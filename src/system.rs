@@ -27,7 +27,11 @@ use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::System::Ole::{
     DoDragDrop, IDropSource, IDropSource_Impl, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK,
 };
-use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+use windows::Win32::System::Power::{
+    GetSystemPowerStatus, RegisterPowerSettingNotification, POWERBROADCAST_SETTING,
+    SYSTEM_POWER_STATUS,
+};
+use windows::Win32::UI::WindowsAndMessaging::DEVICE_NOTIFY_WINDOW_HANDLE;
 use windows::Win32::System::ProcessStatus::EnumProcesses;
 use windows::Win32::System::Registry::{
     RegCloseKey, RegDeleteValueW, RegEnumKeyExW, RegNotifyChangeKeyValue, RegOpenKeyExW,
@@ -53,6 +57,10 @@ pub struct SystemStats {
     pub has_battery: bool,
     pub battery_percent: u8,
     pub is_charging: bool,
+    /// Plugged in but not taking charge: full, or held at a charge limit (e.g. 80% smart charging).
+    pub battery_held: bool,
+    /// Windows' Energy saver (battery saver) is on.
+    pub energy_saver: bool,
     pub cpu_percent: u8,
     pub ram_percent: u8,
     pub ram_used_gb: f32,
@@ -67,6 +75,8 @@ impl Default for SystemStats {
             has_battery: false,
             battery_percent: 100,
             is_charging: true,
+            battery_held: true,
+            energy_saver: false,
             cpu_percent: 0,
             ram_percent: 0,
             ram_used_gb: 0.0,
@@ -190,7 +200,42 @@ fn read_memory() -> (u8, f32, f32) {
     (0, 0.0, 0.0)
 }
 
-pub fn read_power() -> (bool, u8, bool) {
+/// Windows 11's Energy saver, as last announced to the window (see `watch_energy_saver`).
+static ENERGY_SAVER: AtomicBool = AtomicBool::new(false);
+
+/// GUID_ENERGY_SAVER_STATUS: 0 = off, 1 = standard, 2 = high savings. The older battery saver flag
+/// stays 0 in the standard mode.
+const ENERGY_SAVER_STATUS: windows::core::GUID =
+    windows::core::GUID::from_u128(0x550e8400_e29b_41d4_a716_446655440000);
+
+/// Has Windows send `hwnd` the Energy saver state, now and at every change.
+pub fn watch_energy_saver(hwnd: HWND) {
+    unsafe {
+        let _ = RegisterPowerSettingNotification(
+            HANDLE(hwnd.0),
+            &ENERGY_SAVER_STATUS,
+            DEVICE_NOTIFY_WINDOW_HANDLE,
+        );
+    }
+}
+
+/// Takes the setting a PBT_POWERSETTINGCHANGE message points to; true when it was Energy saver.
+///
+/// # Safety
+/// `setting` must be null or the pointer that came with the message.
+pub unsafe fn note_power_setting(setting: *const POWERBROADCAST_SETTING) -> bool {
+    let Some(s) = setting.as_ref() else { return false };
+    if s.PowerSetting != ENERGY_SAVER_STATUS || s.DataLength < 4 {
+        return false;
+    }
+    let status = std::ptr::addr_of!((*setting).Data).cast::<u32>().read_unaligned();
+    ENERGY_SAVER.store(status != 0, Ordering::Relaxed);
+    true
+}
+
+/// Returns (has_battery, percent, plugged_in, held, energy_saver): `held` = plugged in but not
+/// charging (full or paused at a charge limit such as 80% smart charging).
+pub fn read_power() -> (bool, u8, bool, bool, bool) {
     let mut status = SYSTEM_POWER_STATUS::default();
     unsafe {
         if GetSystemPowerStatus(&mut status).is_ok() {
@@ -202,10 +247,13 @@ pub fn read_power() -> (bool, u8, bool) {
                 100
             };
             let is_charging = status.ACLineStatus == 1;
-            return (has_battery, percent, is_charging);
+            // BatteryFlag 8 = "charging"; plugged in without it = full / held at the charge limit.
+            let held = is_charging && (status.BatteryFlag & 8) == 0;
+            let saver = status.SystemStatusFlag == 1 || ENERGY_SAVER.load(Ordering::Relaxed);
+            return (has_battery, percent, is_charging, held, saver);
         }
     }
-    (false, 100, true)
+    (false, 100, true, true, false)
 }
 
 fn read_reg_u64(hkey: HKEY, name: PCWSTR) -> Option<u64> {
@@ -231,7 +279,7 @@ fn read_reg_u64(hkey: HKEY, name: PCWSTR) -> Option<u64> {
     }
 }
 
-fn collect_running_exe_paths() -> Vec<String> {
+pub(crate) fn collect_running_exe_paths() -> Vec<String> {
     let mut pids = [0u32; 1024];
     let mut bytes_returned = 0u32;
     unsafe {
@@ -621,9 +669,10 @@ pub fn is_fullscreen_app_active(self_hwnd: HWND) -> bool {
 }
 
 const RUN_KEY_PATH: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
-const RUN_VALUE_NAME: PCWSTR = w!("Rustamic");
+const RUN_VALUE_NAME: PCWSTR = w!("GlassTopBar");
 
-pub fn is_start_with_windows() -> bool {
+/// True when the legacy `HKCU\...\Run` autostart value exists.
+pub fn has_run_key_autostart() -> bool {
     unsafe {
         let mut hkey = HKEY::default();
         if RegOpenKeyExW(HKEY_CURRENT_USER, RUN_KEY_PATH, 0, KEY_READ, &mut hkey).is_err() {
@@ -635,29 +684,24 @@ pub fn is_start_with_windows() -> bool {
     }
 }
 
-pub fn set_start_with_windows(enable: bool) -> bool {
+fn set_run_key(enable: bool, exe: &str) -> bool {
     unsafe {
         let mut hkey = HKEY::default();
         if RegOpenKeyExW(HKEY_CURRENT_USER, RUN_KEY_PATH, 0, KEY_SET_VALUE, &mut hkey).is_err() {
             return false;
         }
         let ok = if enable {
-            if let Ok(exe) = std::env::current_exe() {
-                let raw_path = exe.to_string_lossy();
-                if raw_path.is_empty() || raw_path.contains('"') || raw_path.contains('\0') {
-                    false
-                } else {
-                    let cmd = format!("\"{raw_path}\"");
-                    let mut wide: Vec<u16> = cmd.encode_utf16().collect();
-                    wide.push(0);
-                    let bytes = std::slice::from_raw_parts(
-                        wide.as_ptr() as *const u8,
-                        wide.len() * std::mem::size_of::<u16>(),
-                    );
-                    RegSetValueExW(hkey, RUN_VALUE_NAME, 0, REG_SZ, Some(bytes)).is_ok()
-                }
-            } else {
+            if exe.is_empty() || exe.contains('"') || exe.contains('\0') {
                 false
+            } else {
+                let cmd = format!("\"{exe}\"");
+                let mut wide: Vec<u16> = cmd.encode_utf16().collect();
+                wide.push(0);
+                let bytes = std::slice::from_raw_parts(
+                    wide.as_ptr() as *const u8,
+                    wide.len() * std::mem::size_of::<u16>(),
+                );
+                RegSetValueExW(hkey, RUN_VALUE_NAME, 0, REG_SZ, Some(bytes)).is_ok()
             }
         } else {
             let _ = RegDeleteValueW(hkey, RUN_VALUE_NAME);
@@ -665,6 +709,131 @@ pub fn set_start_with_windows(enable: bool) -> bool {
         };
         let _ = RegCloseKey(hkey);
         ok
+    }
+}
+
+const LOGON_TASK_NAME: &str = "GlassTopBar";
+
+/// `shutdown.exe` arguments. No `/f` (and a zero delay, as a longer one implies it): apps with
+/// unsaved work can still stop it, like the Start menu's power button.
+fn power_args(restart: bool) -> &'static [&'static str] {
+    if restart {
+        &["/r", "/t", "0"]
+    } else {
+        &["/s", "/hybrid", "/t", "0"]
+    }
+}
+
+/// Shuts the PC down, or restarts it.
+pub fn power_off(restart: bool) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let exe = std::env::var("SystemRoot")
+        .map(|r| format!("{r}\\System32\\shutdown.exe"))
+        .unwrap_or_else(|_| "shutdown.exe".to_string());
+    let _ = std::process::Command::new(exe)
+        .args(power_args(restart))
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn();
+}
+
+fn schtasks(args: &[&str]) -> bool {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let exe = std::env::var("SystemRoot")
+        .map(|r| format!("{r}\\System32\\schtasks.exe"))
+        .unwrap_or_else(|_| "schtasks.exe".to_string());
+    std::process::Command::new(exe)
+        .args(args)
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+/// Task Scheduler definition that starts the app the moment the user signs in. Unlike the
+/// `Run` key it is not queued behind Explorer's startup-app batch, and it runs at normal
+/// priority (4) instead of Task Scheduler's default below-normal 7.
+fn logon_task_xml(exe: &str, user: &str) -> String {
+    let dir = std::path::Path::new(exe)
+        .parent()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let (exe, user, dir) = (xml_escape(exe), xml_escape(user), xml_escape(&dir));
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo><Description>GlassTopBar</Description></RegistrationInfo>
+  <Triggers><LogonTrigger><Enabled>true</Enabled><UserId>{user}</UserId></LogonTrigger></Triggers>
+  <Principals><Principal id="Author"><UserId>{user}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>4</Priority>
+  </Settings>
+  <Actions Context="Author"><Exec><Command>"{exe}"</Command><WorkingDirectory>{dir}</WorkingDirectory></Exec></Actions>
+</Task>
+"#
+    )
+}
+
+fn create_logon_task(exe: &str) -> bool {
+    let user = match (std::env::var("USERDOMAIN"), std::env::var("USERNAME")) {
+        (Ok(d), Ok(u)) if !u.is_empty() => format!("{d}\\{u}"),
+        (_, Ok(u)) if !u.is_empty() => u,
+        _ => return false,
+    };
+    let xml = logon_task_xml(exe, &user);
+    let mut bytes = vec![0xFF, 0xFE];
+    for u in xml.encode_utf16() {
+        bytes.extend_from_slice(&u.to_le_bytes());
+    }
+    let file = std::env::temp_dir().join(format!("rustamic-task-{}.xml", std::process::id()));
+    if std::fs::write(&file, bytes).is_err() {
+        return false;
+    }
+    let path = file.to_string_lossy().into_owned();
+    let ok = schtasks(&["/create", "/tn", LOGON_TASK_NAME, "/xml", &path, "/f"]);
+    let _ = std::fs::remove_file(&file);
+    ok
+}
+
+/// Whether the logon task is still registered (a cleaner or antivirus may have removed it).
+/// Spawns schtasks, so call it off the UI thread.
+pub fn has_logon_task() -> bool {
+    schtasks(&["/query", "/tn", LOGON_TASK_NAME])
+}
+
+/// Turns launch-at-sign-in on or off. On: registers the logon task (and drops the slower
+/// `Run` value so the app isn't started twice), falling back to the `Run` value if the task
+/// can't be created. Spawns schtasks, so call it off the UI thread.
+pub fn set_start_with_windows(enable: bool) -> bool {
+    let exe = std::env::current_exe()
+        .map(|e| e.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if enable {
+        if exe.is_empty() {
+            return false;
+        }
+        if create_logon_task(&exe) {
+            let _ = set_run_key(false, &exe);
+            return true;
+        }
+        set_run_key(true, &exe)
+    } else {
+        let _ = schtasks(&["/delete", "/tn", LOGON_TASK_NAME, "/f"]);
+        set_run_key(false, &exe)
     }
 }
 
@@ -775,8 +944,18 @@ pub fn start_file_drag_out(path: &str) -> bool {
         {
             return false;
         }
-        let pidl_const = pidl as *const _;
-        let data_obj: Result<IDataObject, _> = SHCreateDataObject(None, Some(&[pidl_const]), None);
+        // The shell data object wants the parent folder + a child ID relative to it (a full
+        // path passed as a child of the Desktop gives drop targets an unreadable file list).
+        let parent = windows::Win32::UI::Shell::ILClone(pidl as *const _);
+        if parent.is_null() {
+            CoTaskMemFree(Some(pidl.cast()));
+            return false;
+        }
+        let _ = windows::Win32::UI::Shell::ILRemoveLastID(Some(parent));
+        let child = windows::Win32::UI::Shell::ILFindLastID(pidl as *const _);
+        let data_obj: Result<IDataObject, _> =
+            SHCreateDataObject(Some(parent as *const _), Some(&[child as *const _]), None);
+        windows::Win32::UI::Shell::ILFree(Some(parent as *const _));
         CoTaskMemFree(Some(pidl.cast()));
         let Ok(obj) = data_obj else {
             return false;
@@ -820,12 +999,11 @@ pub fn start_system_monitor(
             let mut reg_watcher: Option<ConsentRegWatcher> = None;
             let mut last: Option<SystemStats> = None;
             let mut last_priv_at: Option<std::time::Instant> = None;
-            let mut last_bat_at: Option<std::time::Instant> = None;
-            let mut cached_power = (false, 100u8, true);
             let mut cached_priv = (false, false);
             let mut prev_want_sys = false;
             let mut force_priv = true;
-            let mut force_bat = true;
+            // Looks left, a second apart, after a wake: the "charging" flag can follow the plug late.
+            let mut settle = 0u8;
 
             loop {
                 let want_sys = active_ref.load(Ordering::Relaxed);
@@ -856,19 +1034,12 @@ pub fn start_system_monitor(
 
                 if want_sys || want_bat || want_priv {
                     let now = std::time::Instant::now();
-                    let (has_battery, battery_percent, is_charging) = if want_bat || want_sys {
-                        let bat_due = force_bat
-                            || last_bat_at
-                                .map(|t| now.duration_since(t) >= std::time::Duration::from_secs(30))
-                                .unwrap_or(true);
-                        if bat_due {
-                            cached_power = read_power();
-                            last_bat_at = Some(now);
-                            force_bat = false;
-                        }
-                        cached_power
+                    let (has_battery, battery_percent, is_charging, battery_held, energy_saver) = if want_bat || want_sys {
+                        // Read every time (one cheap call): a kept value would go out with the next
+                        // CPU/RAM reading and undo the plug/unplug the window has already shown.
+                        read_power()
                     } else {
-                        (false, 100, true)
+                        (false, 100, true, true, false)
                     };
                     let (cpu_percent, ram_percent, ram_used_gb, ram_total_gb) = if want_sys {
                         let cpu = sampler.sample_percent();
@@ -900,6 +1071,8 @@ pub fn start_system_monitor(
                         has_battery,
                         battery_percent,
                         is_charging,
+                        battery_held,
+                        energy_saver,
                         cpu_percent,
                         ram_percent,
                         ram_used_gb,
@@ -933,13 +1106,19 @@ pub fn start_system_monitor(
                 } else {
                     INFINITE
                 };
+                let wait_ms = if settle > 0 && want_bat {
+                    settle -= 1;
+                    wait_ms.min(1_000)
+                } else {
+                    wait_ms
+                };
 
                 unsafe {
                     if let Some(ref watcher) = reg_watcher {
                         let handles = [wake_ref.raw(), watcher.event_handle()];
                         let res = WaitForMultipleObjects(&handles, false, wait_ms);
                         if res.0 == 0 {
-                            force_bat = true;
+                            settle = 5;
                             force_priv = true;
                         } else if res.0 == 1 {
                             watcher.rearm();
@@ -949,7 +1128,7 @@ pub fn start_system_monitor(
                         let handles = [wake_ref.raw()];
                         let res = WaitForMultipleObjects(&handles, false, wait_ms);
                         if res.0 == 0 {
-                            force_bat = true;
+                            settle = 5;
                             force_priv = true;
                         }
                     }

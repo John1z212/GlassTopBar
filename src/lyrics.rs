@@ -605,6 +605,142 @@ fn track_title_matches(record_title: &str, expected_title: &str, record_artist: 
     matched * 5 >= exp_words.len() * 3 && rev_matched * 5 >= rec_words.len() * 3
 }
 
+/// Lower case without accents, so "Xuân Ca" equals "Xuan Ca" and "KØDEINE" equals "Kodeine".
+fn fold_accents(s: &str) -> String {
+    const FOLD: &[(&str, char)] = &[
+        ("àáảãạăằắẳẵặâầấẩẫậäåāą", 'a'),
+        ("èéẻẽẹêềếểễệëēęě", 'e'),
+        ("ìíỉĩịïîīı", 'i'),
+        ("òóỏõọôồốổỗộơờớởỡợöøōő", 'o'),
+        ("ùúủũụưừứửữựüûūůű", 'u'),
+        ("ỳýỷỹỵÿ", 'y'),
+        ("đð", 'd'),
+        ("çćč", 'c'),
+        ("ñńň", 'n'),
+        ("śšşș", 's'),
+        ("źžż", 'z'),
+        ("ł", 'l'),
+        ("ğ", 'g'),
+        ("řŕ", 'r'),
+        ("ťţț", 't'),
+    ];
+    s.to_lowercase()
+        .chars()
+        // Combining accents (a decomposed name)
+        .filter(|c| !('\u{300}'..='\u{36F}').contains(c))
+        .map(|c| {
+            if c.is_ascii() {
+                return c;
+            }
+            FOLD.iter().find(|(set, _)| set.contains(c)).map_or(c, |f| f.1)
+        })
+        .collect()
+}
+
+/// The artists named in a credit ("A, B feat. C" -> a, b, c), normalized.
+fn artist_parts(credit: &str) -> Vec<String> {
+    let mut t = format!(" {} ", fold_accents(&fold_fullwidth(credit)));
+    for word in [" feat. ", " feat ", " ft. ", " ft ", " featuring ", " with ", " and ", " va ", " x ", " vs ", " vs. "] {
+        t = t.replace(word, ",");
+    }
+    t.split([',', '&', '/', ';', '+', '×', '、', '(', ')', '[', ']', '|'])
+        .flat_map(|p| p.split(" - "))
+        .map(norm_words)
+        .filter(|p| !p.is_empty())
+        .collect()
+}
+
+/// Whether `words` holds `part` as whole words (short names are too common to count).
+fn holds_name(words: &str, part: &str) -> bool {
+    part.chars().count() >= 4 && format!(" {words} ").contains(&format!(" {part} "))
+}
+
+/// Whether a lyrics record's artist is the one playing: they share at least one name.
+pub(crate) fn artists_match(record_artist: &str, artist: &str) -> bool {
+    let compact = |p: &str| p.replace(' ', "");
+    let (rec, want) = (artist_parts(record_artist), artist_parts(artist));
+    rec.iter().any(|a| {
+        want.iter()
+            .any(|b| compact(a) == compact(b) || holds_name(a, b) || holds_name(b, a))
+    })
+}
+
+/// The song's own name: no accents, no "(Remix)" / " - Lofi Ver." ending.
+pub(crate) fn song_name(title: &str) -> String {
+    const VERSION: &[&str] = &[
+        "remix", "mix", "lofi", "live", "ver", "version", "cover", "acoustic", "house", "edit", "drill", "piano", "beat",
+    ];
+    let mut t = fold_accents(&fold_fullwidth(title)).trim().to_string();
+    loop {
+        let cut = match t.rfind(['(', '[']) {
+            Some(i) if t.ends_with([')', ']']) => Some(i),
+            _ => t.rfind(" - "),
+        };
+        let Some(i) = cut.filter(|&i| i > 0 && norm_words(&t[i..]).split(' ').any(|w| VERSION.contains(&w))) else {
+            return norm_words(&t);
+        };
+        t.truncate(i);
+        t.truncate(t.trim_end().len());
+    }
+}
+
+/// Letters only Vietnamese uses (French or Spanish accents don't count).
+fn has_vietnamese(s: &str) -> bool {
+    s.chars()
+        .any(|c| matches!(c, 'ă' | 'Ă' | 'đ' | 'Đ' | 'ơ' | 'Ơ' | 'ư' | 'Ư' | '\u{1EA0}'..='\u{1EF9}'))
+}
+
+/// Lyrics of the same song by another singer (a cover), for when the one playing has none. A
+/// shared title is not enough: the length has to fit, no record of that title may have other
+/// words, and either two singers agree on them or a Vietnamese title of three words or more has
+/// Vietnamese words.
+fn pick_cover(records: &[LrcLibRecord], duration_secs: f64, title: &str) -> Option<(Vec<LyricLine>, Option<f64>)> {
+    struct Cover<'a> {
+        rec: &'a LrcLibRecord,
+        lines: Vec<LyricLine>,
+        words: std::collections::HashSet<String>,
+    }
+    let name = song_name(title);
+    let covers: Vec<Cover> = records
+        .iter()
+        .filter(|r| !r.instrumental && song_name(r.track_name.as_deref().unwrap_or("")) == name)
+        .filter_map(|rec| {
+            let lines = parse_lrc_with_duration(rec.synced_lyrics.as_deref()?, rec.duration.or(Some(duration_secs)));
+            let words: std::collections::HashSet<String> = lines
+                .iter()
+                .flat_map(|l| norm_words(&fold_accents(&l.text)).split(' ').map(str::to_owned).collect::<Vec<_>>())
+                .filter(|w| !w.is_empty())
+                .collect();
+            (words.len() >= 8).then_some(Cover { rec, lines, words })
+        })
+        .collect();
+    let off = |c: &Cover| c.rec.duration.map_or(999.0, |d| (d - duration_secs).abs());
+    let best = covers.iter().min_by(|a, b| off(a).total_cmp(&off(b)))?;
+    let same = |c: &Cover| {
+        let shared = c.words.intersection(&best.words).count();
+        shared * 2 >= c.words.len() + best.words.len() - shared
+    };
+    if off(best) > 6.0 || !covers.iter().all(same) {
+        return None;
+    }
+    let artist = |c: &Cover| c.rec.artist_name.clone().unwrap_or_default();
+    let agreed = covers.iter().any(|c| !artists_match(&artist(c), &artist(best)));
+    let vi_title = has_vietnamese(title);
+    let vi_lines = best.lines.iter().filter(|l| has_vietnamese(&l.text)).count();
+    let vi_words = vi_lines * 2 >= best.lines.iter().filter(|l| !l.text.is_empty()).count();
+    let fits = if vi_title { vi_words && (agreed || name.split(' ').count() >= 3) } else { agreed };
+    fits.then(|| (best.lines.clone(), best.rec.duration))
+}
+
+fn is_browser_hint(source_hint: &str) -> bool {
+    let hint = source_hint.to_ascii_lowercase();
+    [
+        "youtube", "chrome", "edge", "brave", "firefox", "opera", "vivaldi", "cốc cốc", "coccoc", "zen", "arc",
+    ]
+    .iter()
+    .any(|b| hint.contains(b))
+}
+
 // ------------------------------------------------------------------- Credit & Notice Filtering
 // Strips songwriter/production credit lines and instrumental notices so only real sung lyrics show.
 
@@ -1178,6 +1314,8 @@ fn netease_matches(hits: &Value, title: &str, artist: &str, duration_ms: u64) ->
         .filter(|t| !t.is_empty())
         .collect();
     let (artist_latin, artist_norm) = (is_latin_script(artist), netease_norm(artist));
+    // Names in two scripts can't be compared; a title like "Love You" alone proves nothing.
+    let title_latin = is_latin_script(title);
     if titles.is_empty() || artist_norm.is_empty() {
         return Vec::new();
     }
@@ -1231,7 +1369,7 @@ fn netease_matches(hits: &Value, title: &str, artist: &str, duration_ms: u64) ->
             .any(|a| netease_names(a).contains(&artist_norm))
         {
             named.push(all.len());
-        } else if !first.is_empty() && delta <= 1000 && is_latin_script(first) != artist_latin {
+        } else if !title_latin && !first.is_empty() && delta <= 1000 && is_latin_script(first) != artist_latin {
             by_length.push(all.len());
         }
         all.push(hit);
@@ -1359,10 +1497,11 @@ fn extract_netease_lyrics(value: &Value, song_secs: f64) -> Vec<LyricLine> {
 // ------------------------------------------------------------------- Persistent Disk Cache
 // Atomic writes, separate found/not-found TTLs, and LRU cap eviction by mtime (~2-4 KB per song JSON).
 
-const DISK_CACHE_VERSION: u32 = 9;
-const DISK_CACHE_TTL_FOUND_SECS: u64 = 14 * 24 * 3600;
+const DISK_CACHE_VERSION: u32 = 10;
+/// Found lyrics stay offline for good: a cached song is never downloaded again.
+const DISK_CACHE_TTL_FOUND_SECS: u64 = u64::MAX;
 const DISK_CACHE_TTL_NONE_SECS: u64 = 3 * 24 * 3600;
-const DISK_CACHE_MAX_BYTES: u64 = 5 * 1024 * 1024; // 5 MB cap (~1500+ songs!)
+const DISK_CACHE_MAX_BYTES: u64 = 50 * 1024 * 1024; // 50 MB cap (~15000+ songs) so cached songs aren't evicted and re-fetched
 const DISK_CACHE_SWEEP_EVERY: u32 = 25;
 
 #[derive(Serialize, Deserialize)]
@@ -1395,10 +1534,7 @@ impl LyricsDiskCache {
     fn default_dir() -> PathBuf {
         #[cfg(target_os = "windows")]
         {
-            let base = std::env::var("APPDATA")
-                .map(PathBuf::from)
-                .unwrap_or_else(|_| PathBuf::from("."));
-            base.join("DynamicRust").join("lyrics_cache")
+            crate::config::data_dir().join("lyrics_cache")
         }
         #[cfg(target_os = "macos")]
         {
@@ -1582,17 +1718,17 @@ impl LyricsDiskCache {
 // (eliminates redundant TCP/TLS handshakes while keeping ZERO third-party HTTP/TLS crates!).
 
 #[cfg(target_os = "windows")]
-struct WinHttpClient {
+pub(crate) struct WinHttpClient {
     session: *mut c_void,
     conns: HashMap<&'static str, *mut c_void>,
 }
 
 #[cfg(target_os = "windows")]
 impl WinHttpClient {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let session = unsafe {
             let s = WinHttpOpen(
-                w!("Rustamic/1.1.0 (https://github.com/AndrewQng/DynamicRust)"),
+                w!("GlassTopBar/1.0"),
                 WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                 PCWSTR::null(),
                 PCWSTR::null(),
@@ -1638,13 +1774,21 @@ impl WinHttpClient {
     /// Performs a pooled native Win32 WinHTTP HTTPS GET with bounded retry on `429` (`Retry-After`)
     /// and `502..=504` transient upstream overloads.
     /// Returns `Ok((status_code, body))` on a clean HTTP response, or `Err(())` on network/timeout failure.
-    fn get(
+    pub(crate) fn get(
         &mut self,
         host: &'static str,
         path_and_query: &str,
         extra_headers: &str,
     ) -> Result<(u32, String), ()> {
-        self.request_method(host, false, path_and_query, extra_headers, &[], 512 * 1024)
+        let (status, body) = self.request_method(host, false, path_and_query, extra_headers, &[], 512 * 1024)?;
+        Ok((status, String::from_utf8_lossy(&body).into_owned()))
+    }
+
+    /// A picture, or `None` when it is missing, cut off by the limit or unreachable.
+    pub(crate) fn get_bytes(&mut self, host: &'static str, path_and_query: &str) -> Option<Vec<u8>> {
+        const LIMIT: usize = 2 * 1024 * 1024;
+        let (status, body) = self.request_method(host, false, path_and_query, "", &[], LIMIT).ok()?;
+        (status == 200 && !body.is_empty() && body.len() < LIMIT).then_some(body)
     }
 
     fn post(
@@ -1654,7 +1798,8 @@ impl WinHttpClient {
         extra_headers: &str,
         body: &[u8],
     ) -> Result<(u32, String), ()> {
-        self.request_method(host, true, path_and_query, extra_headers, body, 1536 * 1024)
+        let (status, body) = self.request_method(host, true, path_and_query, extra_headers, body, 1536 * 1024)?;
+        Ok((status, String::from_utf8_lossy(&body).into_owned()))
     }
 
     fn request_method(
@@ -1665,7 +1810,7 @@ impl WinHttpClient {
         extra_headers: &str,
         req_body: &[u8],
         max_body_bytes: usize,
-    ) -> Result<(u32, String), ()> {
+    ) -> Result<(u32, Vec<u8>), ()> {
         // Retry once with a fresh connection handle on stale socket, and up to 2 short waits on 429/502-504
         for attempt in 0..3 {
             let Some(conn) = self.conn_for(host) else {
@@ -1708,7 +1853,7 @@ impl WinHttpClient {
         extra_headers: &str,
         req_body: &[u8],
         max_body_bytes: usize,
-    ) -> Result<(u32, String, Option<u64>), ()> {
+    ) -> Result<(u32, Vec<u8>, Option<u64>), ()> {
         unsafe {
             let wide_path = to_wide(path_and_query);
             let method = if is_post { w!("POST") } else { w!("GET") };
@@ -1794,21 +1939,7 @@ impl WinHttpClient {
             }
 
             let _ = WinHttpCloseHandle(req);
-            let text = match String::from_utf8(body) {
-                Ok(s) => s,
-                Err(e) => {
-                    let valid_up_to = e.utf8_error().valid_up_to();
-                    let incomplete_tail = e.utf8_error().error_len().is_none();
-                    let mut raw = e.into_bytes();
-                    if incomplete_tail && raw.len().saturating_sub(valid_up_to) <= 3 {
-                        raw.truncate(valid_up_to);
-                        String::from_utf8(raw).map_err(|_| ())?
-                    } else {
-                        String::from_utf8_lossy(&raw).into_owned()
-                    }
-                }
-            };
-            Ok((status_code, text, retry_after_secs))
+            Ok((status_code, body, retry_after_secs))
         }
     }
 }
@@ -1878,7 +2009,7 @@ impl WinHttpClient {
                 "--max-filesize",
                 "786432",
                 "-A",
-                "Rustamic/1.5 (https://github.com/AndrewQng/DynamicRust)",
+                "GlassTopBar/1.0",
                 "-w",
                 "\n%{http_code}",
             ]);
@@ -2579,21 +2710,8 @@ fn maybe_align_mv_lyrics(
     if lines.is_empty() || duration_secs < 45.0 {
         return;
     }
-    let hint_low = source_hint.to_ascii_lowercase();
-    let is_browser_source = hint_low.contains("chrome")
-        || hint_low.contains("edge")
-        || hint_low.contains("brave")
-        || hint_low.contains("firefox")
-        || hint_low.contains("opera")
-        || hint_low.contains("vivaldi")
-        || hint_low.contains("cốc cốc")
-        || hint_low.contains("coccoc")
-        || hint_low.contains("zen")
-        || hint_low.contains("arc");
-    let looks_youtube = video_id.is_some()
-        || hint_low.contains("youtube")
-        || title_looks_like_mv(raw_title)
-        || is_browser_source;
+    let looks_youtube =
+        video_id.is_some() || title_looks_like_mv(raw_title) || is_browser_hint(source_hint);
     if !looks_youtube {
         return;
     }
@@ -2894,7 +3012,7 @@ fn fetch_synced_lyrics(
     }
 
     let mut outcome =
-        fetch_synced_lyrics_raw(http, raw_title, raw_artist, raw_album, duration_secs, cancelled);
+        fetch_synced_lyrics_raw(http, raw_title, raw_artist, raw_album, duration_secs, source_hint, cancelled);
     if !outcome.lines.is_empty() && !cancelled() {
         maybe_align_mv_lyrics(
             http,
@@ -2917,6 +3035,7 @@ fn fetch_synced_lyrics_raw(
     raw_artist: &str,
     raw_album: &str,
     duration_secs: f64,
+    source_hint: &str,
     cancelled: &mut dyn FnMut() -> bool,
 ) -> FetchOutcome {
     let (raw_ct, raw_ca) = clean_track_query(raw_title, raw_artist);
@@ -3005,7 +3124,7 @@ fn fetch_synced_lyrics_raw(
             url_encode_component(&clean_artist)
         );
         let (lines, dur, ok) =
-            pick_best_from_search(http, &search_q, duration_secs, &clean_title, 25.0, true);
+            pick_best_from_search(http, &search_q, duration_secs, &clean_title, 25.0, &|_, _, _| true);
         all_ok &= ok;
         if !lines.is_empty() {
             return FetchOutcome {
@@ -3024,7 +3143,7 @@ fn fetch_synced_lyrics_raw(
             url_encode_component(&right)
         );
         let (lines, dur, ok) =
-            pick_best_from_search(http, &q_song_artist, duration_secs, &left, 22.0, true);
+            pick_best_from_search(http, &q_song_artist, duration_secs, &left, 22.0, &|_, _, _| true);
         all_ok &= ok;
         if !lines.is_empty() {
             return FetchOutcome {
@@ -3040,7 +3159,7 @@ fn fetch_synced_lyrics_raw(
             url_encode_component(&left)
         );
         let (lines, dur, ok) =
-            pick_best_from_search(http, &q_artist_song, duration_secs, &right, 22.0, true);
+            pick_best_from_search(http, &q_artist_song, duration_secs, &right, 22.0, &|_, _, _| true);
         all_ok &= ok;
         if !lines.is_empty() {
             return FetchOutcome {
@@ -3060,7 +3179,9 @@ fn fetch_synced_lyrics_raw(
         let (records, ok) = fetch_search_records(http, &q_pair);
         all_ok &= ok;
         if let Some(recs) = records {
-            let (lines, dur) = pick_best_from_records(&recs, duration_secs, &left, 16.0, true);
+            // Either side can be the song: the other one must then be its artist.
+            let by_right = |_: &str, a: &str, _: f64| artists_match(a, &right);
+            let (lines, dur) = pick_best_from_records(&recs, duration_secs, &left, 16.0, &by_right);
             if !lines.is_empty() {
                 return FetchOutcome {
                     lines,
@@ -3068,8 +3189,9 @@ fn fetch_synced_lyrics_raw(
                     clean: true,
                 };
             }
+            let by_left = |_: &str, a: &str, _: f64| artists_match(a, &left);
             let (lines_r, dur_r) =
-                pick_best_from_records(&recs, duration_secs, &right, 16.0, true);
+                pick_best_from_records(&recs, duration_secs, &right, 16.0, &by_left);
             if !lines_r.is_empty() {
                 return FetchOutcome {
                     lines: lines_r,
@@ -3084,6 +3206,21 @@ fn fetch_synced_lyrics_raw(
         return FetchOutcome { lines: Vec::new(), duration_secs: None, clean: false };
     }
 
+    // The searches below also return other artists' songs of the same name ("Love You", "Matcha
+    // Latte"): the artist has to fit, or the song has no lyrics. A web video's "artist" is often
+    // just its channel, so there the video title may name the singer, or be long enough to tell.
+    let title_words = norm_words(&fold_accents(raw_title));
+    let own_title = norm_words(&clean_title);
+    let web = is_browser_hint(source_hint);
+    let artist_ok = |rec_title: &str, rec_artist: &str, diff: f64| {
+        artists_match(rec_artist, &clean_artist)
+            || (web
+                && (artist_parts(rec_artist).iter().any(|a| holds_name(&title_words, a))
+                    || (diff <= 5.0
+                        && own_title.split(' ').count() >= 3
+                        && norm_words(rec_title) == own_title)))
+    };
+
     // 4. Broader combined fallback (when artist tag differs slightly)
     if !clean_artist.is_empty() {
         let broad_q = format!(
@@ -3091,7 +3228,7 @@ fn fetch_synced_lyrics_raw(
             url_encode_component(&format!("{clean_title} {clean_artist}"))
         );
         let (lines, dur, ok) =
-            pick_best_from_search(http, &broad_q, duration_secs, &clean_title, 18.0, true);
+            pick_best_from_search(http, &broad_q, duration_secs, &clean_title, 18.0, &artist_ok);
         all_ok &= ok;
         if !lines.is_empty() {
             return FetchOutcome {
@@ -3102,14 +3239,31 @@ fn fetch_synced_lyrics_raw(
         }
     }
 
-    // 5. Title-only fallback (strict duration <= 12s + title verification so random YouTube vlogs
+    // 5. Title-only search (strict duration <= 12s + title and artist checks so random YouTube vlogs
     // and 90-second Apple Music previews NEVER false-match!)
     if duration_secs >= 45.0 {
         let title_q = format!("/api/search?q={}", url_encode_component(&clean_title));
-        let (lines, dur, ok) =
-            pick_best_from_search(http, &title_q, duration_secs, &clean_title, 12.0, true);
+        let (records, ok) = fetch_search_records(http, &title_q);
         all_ok &= ok;
+        let mut records = records.unwrap_or_default();
+        let (lines, dur) =
+            pick_best_from_records(&records, duration_secs, &clean_title, 12.0, &artist_ok);
         if !lines.is_empty() {
+            return FetchOutcome {
+                lines,
+                duration_secs: dur,
+                clean: true,
+            };
+        }
+        // A remix or live title finds only itself: look the song itself up too.
+        let name = song_name(&clean_title);
+        if name != norm_words(&fold_accents(&clean_title)) && !cancelled() {
+            let (more, ok) =
+                fetch_search_records(http, &format!("/api/search?q={}", url_encode_component(&name)));
+            all_ok &= ok;
+            records.extend(more.unwrap_or_default());
+        }
+        if let Some((lines, dur)) = pick_cover(&records, duration_secs, &clean_title) {
             return FetchOutcome {
                 lines,
                 duration_secs: dur,
@@ -3237,12 +3391,13 @@ fn fetch_search_records(
     }
 }
 
+/// The best record whose title fits and for which `artist_ok(title, artist, seconds off)` holds.
 fn pick_best_from_records(
     records: &[LrcLibRecord],
     duration_secs: f64,
     expected_title: &str,
     max_dur_diff: f64,
-    require_title_match: bool,
+    artist_ok: &dyn Fn(&str, &str, f64) -> bool,
 ) -> (Vec<LyricLine>, Option<f64>) {
     let song_dur_opt = (duration_secs >= 15.0).then_some(duration_secs);
     let mut best_lines: Vec<LyricLine> = Vec::new();
@@ -3255,22 +3410,19 @@ fn pick_best_from_records(
         let Some(ref lrc) = rec.synced_lyrics else {
             continue;
         };
-        if require_title_match {
-            let rec_title = rec.track_name.as_deref().unwrap_or("");
-            let rec_artist = rec.artist_name.as_deref().unwrap_or("");
-            if !track_title_matches(rec_title, expected_title, rec_artist) {
-                continue;
-            }
+        let rec_title = rec.track_name.as_deref().unwrap_or("");
+        let rec_artist = rec.artist_name.as_deref().unwrap_or("");
+        let diff = rec.duration.map_or(999.0, |d| (d - duration_secs).abs());
+        if !track_title_matches(rec_title, expected_title, rec_artist)
+            || !artist_ok(rec_title, rec_artist, diff)
+        {
+            continue;
         }
         let parsed = parse_lrc_with_duration(lrc, rec.duration.or(song_dur_opt));
         if parsed.is_empty() {
             continue;
         }
         if duration_secs >= 15.0 {
-            let diff = rec
-                .duration
-                .map(|d| (d - duration_secs).abs())
-                .unwrap_or(999.0);
             if diff <= max_dur_diff && diff < best_diff {
                 best_diff = diff;
                 best_lines = parsed;
@@ -3289,7 +3441,7 @@ fn pick_best_from_search(
     duration_secs: f64,
     expected_title: &str,
     max_dur_diff: f64,
-    require_title_match: bool,
+    artist_ok: &dyn Fn(&str, &str, f64) -> bool,
 ) -> (Vec<LyricLine>, Option<f64>, bool) {
     let (records, ok) = fetch_search_records(http, path_and_query);
     let Some(records) = records else {
@@ -3300,7 +3452,7 @@ fn pick_best_from_search(
         duration_secs,
         expected_title,
         max_dur_diff,
-        require_title_match,
+        artist_ok,
     );
     (lines, dur, true)
 }
@@ -3666,6 +3818,58 @@ mod tests {
     }
 
     #[test]
+    fn test_other_artists_songs_of_the_same_name_are_refused() {
+        assert!(artists_match("Xuan Ca", "Xuân Ca"));
+        assert!(artists_match("SPACESPEAKERS, Kodeine", "KØDEINE feat. Touliver"));
+        assert!(artists_match("Jack", "Jack - J97"));
+        assert!(artists_match("SOOBIN Hoàng Sơn", "SOOBIN"));
+        assert!(artists_match("LilVan", "Lil Van"));
+        assert!(!artists_match("Mata", "Xuân Ca"));
+        assert!(!artists_match("CAT NIGHT, Cosmic", "MayBae"));
+        assert!(!artists_match("", "Soonerr"));
+
+        let rec = |artist: &str| LrcLibRecord {
+            track_name: Some("Love You".into()),
+            artist_name: Some(artist.into()),
+            duration: Some(181.0),
+            synced_lyrics: Some("[00:19.85]a\n[00:22.22]b".into()),
+            instrumental: false,
+        };
+        let pick = |artist: &str| {
+            let ok = |_: &str, a: &str, _: f64| artists_match(a, "Soonerr");
+            pick_best_from_records(&[rec(artist)], 180.0, "LOVE YOU", 12.0, &ok).0
+        };
+        assert!(pick("Los Vecinos").is_empty());
+        assert!(!pick("Soonerr").is_empty());
+
+        // A cover is fine when its words are the song's: two singers agree on them, or a long
+        // Vietnamese title has Vietnamese words. Other words under the same title rule it out.
+        let cover = |title: &str, artist: &str, secs: f64, words: &str| LrcLibRecord {
+            track_name: Some(title.into()),
+            artist_name: Some(artist.into()),
+            duration: Some(secs),
+            synced_lyrics: Some(format!("[00:10.00]{words}\n[00:20.00]{words} nữa")),
+            instrumental: false,
+        };
+        let vi = "Người ơi dù có đi xa em vẫn nhớ về anh từng ngày";
+        let other = "Mùa đông năm trước lạnh căm riêng tôi đứng giữa phố quen mưa rơi";
+        let es = "Mi vecina es una chica moderna lleva minifalda y enseña piernas";
+        let a = cover("Em Của Quá Khứ", "Nguyễn Đình Vũ", 209.0, vi);
+        let b = cover("Em Của Quá Khứ (Lofi Ver.)", "Orinn", 230.0, vi);
+        let c = cover("Em Của Quá Khứ", "Ai Đó", 209.5, other);
+        assert!(pick_cover(std::slice::from_ref(&a), 208.0, "Em Của Quá Khứ - Remix").is_some());
+        assert!(pick_cover(std::slice::from_ref(&a), 190.0, "Em Của Quá Khứ").is_none());
+        assert!(pick_cover(&[a, b, c], 208.0, "Em Của Quá Khứ").is_none());
+        let x = cover("Love You", "A Band", 181.0, es);
+        assert!(pick_cover(std::slice::from_ref(&x), 180.0, "LOVE YOU").is_none());
+        assert!(pick_cover(&[x, cover("Love You", "Someone", 200.0, es)], 180.0, "LOVE YOU").is_some());
+
+        // NetEase: another script's artist only counts for a title in that script.
+        let hits = json!([{"name": "Love You", "ar": [{"name": "王力宏"}], "dt": 180000, "id": 7}]);
+        assert!(netease_matches(&hits, "Love You", "Soonerr", 180000).is_empty());
+    }
+
+    #[test]
     fn test_speed_edit_extraction_and_consensus_retiming() {
         assert_eq!(
             extract_speed_edit_original("After Dark (Slowed + Reverb)"),
@@ -3773,6 +3977,22 @@ mod tests {
         assert!(cache.load("NoLyric|Artist", 115).is_none());
         // Found cache expired at 1015s
         assert!(cache.load("Song|Artist", 1015).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_disk_cache_found_lyrics_never_expire() {
+        let dir = std::env::temp_dir().join(format!("dynamic-rust-lyr-perm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cache = LyricsDiskCache::new(dir.clone(), DISK_CACHE_TTL_FOUND_SECS, DISK_CACHE_TTL_NONE_SECS);
+        let sample = vec![LyricLine {
+            time_secs: 2.0,
+            text: "Offline".into(),
+        }];
+        cache.store("Song|Artist", &sample, Some(180.0), 10);
+        // Ten years later it is still served from disk (no re-download)
+        let later = 10 + 10 * 365 * 24 * 3600;
+        assert_eq!(cache.load("Song|Artist", later).expect("still cached").0, sample);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

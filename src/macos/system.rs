@@ -12,6 +12,10 @@ pub struct SystemStats {
     pub has_battery: bool,
     pub battery_percent: u8,
     pub is_charging: bool,
+    /// Plugged in but not taking charge: full, or held at a charge limit (optimized charging).
+    pub battery_held: bool,
+    /// Windows' Energy saver (battery saver) is on.
+    pub energy_saver: bool,
     pub cpu_percent: u8,
     pub ram_percent: u8,
     pub ram_used_gb: f32,
@@ -26,6 +30,8 @@ impl Default for SystemStats {
             has_battery: false,
             battery_percent: 100,
             is_charging: true,
+            battery_held: true,
+            energy_saver: false,
             cpu_percent: 0,
             ram_percent: 0,
             ram_used_gb: 0.0,
@@ -200,7 +206,9 @@ pub fn read_memory() -> (u8, f32, f32) {
     )
 }
 
-fn parse_pmset_battery(output: &str) -> (bool, u8, bool) {
+/// Returns (has_battery, percent, plugged_in, held): `held` = plugged in but not charging (charged,
+/// or paused by optimized charging / a charge limit).
+fn parse_pmset_battery(output: &str) -> (bool, u8, bool, bool) {
     for line in output.lines() {
         if !line.contains("InternalBattery") {
             continue;
@@ -211,24 +219,25 @@ fn parse_pmset_battery(output: &str) -> (bool, u8, bool) {
                 || low.contains("charged;")
                 || low.contains("finishing charge")
                 || low.contains("ac attached"));
+        let held = charging && (low.contains("charged;") || low.contains("not charging"));
         for tok in line.split_whitespace() {
             let clean = tok.trim_end_matches(';');
             if let Some(num) = clean.strip_suffix('%') {
                 if let Ok(pct) = num.parse::<u8>() {
-                    return (true, pct.min(100), charging);
+                    return (true, pct.min(100), charging, held);
                 }
             }
         }
     }
-    (false, 100, true)
+    (false, 100, true, true)
 }
 
-pub fn read_power() -> (bool, u8, bool) {
+pub fn read_power() -> (bool, u8, bool, bool) {
     let Ok(out) = Command::new("/usr/bin/pmset").args(["-g", "batt"]).output() else {
-        return (false, 100, true);
+        return (false, 100, true, true);
     };
     if !out.status.success() {
-        return (false, 100, true);
+        return (false, 100, true, true);
     }
     parse_pmset_battery(&String::from_utf8_lossy(&out.stdout))
 }
@@ -480,7 +489,7 @@ pub fn start_system_monitor(
         .spawn(move || {
             let mut cpu = CpuSampler::default();
             let mut last_bat_at: Option<std::time::Instant> = None;
-            let mut cached_power = (false, 100u8, true);
+            let mut cached_power = (false, 100u8, true, true);
             let mut prev_want_sys = false;
             loop {
                 let want_sys = active_bg.load(Ordering::Relaxed);
@@ -499,7 +508,7 @@ pub fn start_system_monitor(
                     continue;
                 }
 
-                let (has_battery, battery_percent, is_charging) = if want_bat {
+                let (has_battery, battery_percent, is_charging, battery_held) = if want_bat {
                     let due = last_bat_at
                         .map(|t| t.elapsed() >= Duration::from_secs(30))
                         .unwrap_or(true);
@@ -509,7 +518,7 @@ pub fn start_system_monitor(
                     }
                     cached_power
                 } else {
-                    (false, 100, true)
+                    (false, 100, true, true)
                 };
                 let (cpu_percent, ram_percent, ram_used_gb, ram_total_gb) = if want_sys {
                     let c = cpu.sample();
@@ -528,6 +537,8 @@ pub fn start_system_monitor(
                     has_battery,
                     battery_percent,
                     is_charging,
+                    battery_held,
+                    energy_saver: false,
                     cpu_percent,
                     ram_percent,
                     ram_used_gb,
@@ -578,9 +589,9 @@ mod tests {
     #[test]
     fn parse_pmset_battery_sample() {
         let sample = "Now drawing from 'Battery Power'\n -InternalBattery-0 (id=123456)\t84%; discharging; 5:21 remaining present: true\n";
-        assert_eq!(parse_pmset_battery(sample), (true, 84, false));
+        assert_eq!(parse_pmset_battery(sample), (true, 84, false, false));
 
         let charging = "Now drawing from 'AC Power'\n -InternalBattery-0 (id=123456)\t92%; charging; 0:18 remaining present: true\n";
-        assert_eq!(parse_pmset_battery(charging), (true, 92, true));
+        assert_eq!(parse_pmset_battery(charging), (true, 92, true, false));
     }
 }

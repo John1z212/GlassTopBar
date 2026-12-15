@@ -20,7 +20,7 @@ static NEXT_ART_ID: AtomicU64 = AtomicU64::new(1);
 static FONT_INTER: &[u8] = include_bytes!("../../fonts/Inter.ttf");
 static FONT_JAKARTA: &[u8] = include_bytes!("../../fonts/PlusJakartaSans.ttf");
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Rgba {
     pub r: f32,
     pub g: f32,
@@ -58,6 +58,11 @@ impl Rgba {
     }
 
     #[allow(dead_code)]
+    /// Too dark for a black shadow under it.
+    pub fn is_dark(self) -> bool {
+        0.299 * self.r + 0.587 * self.g + 0.114 * self.b < 0.35
+    }
+
     pub fn rgb_key(self) -> u32 {
         let r = (self.r.clamp(0.0, 1.0) * 255.0).round() as u32;
         let g = (self.g.clamp(0.0, 1.0) * 255.0).round() as u32;
@@ -146,6 +151,8 @@ pub struct DecodedArt {
     art_pixmap: Pixmap,
     backdrop_pixmap: Pixmap,
     pub tint: Rgba,
+    /// Mean luminance (0..1) of the image, used to keep white text readable over a bright art tint.
+    pub luma: f32,
     pub is_placeholder_icon: bool,
 }
 
@@ -325,6 +332,11 @@ pub struct NativeRenderer {
     cur_dirty: DirtyRect,
     full_dirty: bool,
     hint_text: bool,
+    ink: Rgba,
+    tone: Option<Rgba>,
+    art_strength: f32,
+    /// Soft shadow under the Top Bar text (the "Text shadow" setting).
+    pub text_shadow: bool,
 
     fonts: Vec<FontEntry>,
     family_map: HashMap<String, Option<usize>>,
@@ -359,6 +371,10 @@ impl NativeRenderer {
             cur_dirty: DirtyRect { x: 0, y: 0, w, h },
             full_dirty: true,
             hint_text: true,
+            ink: Rgba::new(1.0, 1.0, 1.0, 1.0),
+            tone: None,
+            art_strength: 1.0,
+            text_shadow: true,
             fonts: vec![inter, jakarta],
             family_map: HashMap::with_capacity(8),
             fallback_paths: HashMap::with_capacity(8),
@@ -544,8 +560,34 @@ impl NativeRenderer {
         }
     }
 
+    /// Colour of every white text and icon, the user's choice (set before each frame).
+    pub fn set_ink(&mut self, c: Rgba) {
+        self.ink = c;
+    }
+
+    /// Glass colour of a coloured preset (`None` = the plain one's tint) and how strongly the album
+    /// art colours the glass (1.0 = normal), set before each frame.
+    pub fn set_tone(&mut self, tone: Option<Rgba>, art_strength: f32) {
+        self.art_strength = art_strength;
+        if self.tone != tone {
+            self.tone = tone;
+            self.capsule_cache = None;
+        }
+    }
+
+    /// `c` in the user's text colour when it is white (its opacity stays); other colours (accent,
+    /// warnings, battery) are left alone.
+    pub fn ink(&self, c: Rgba) -> Rgba {
+        if c.r >= 0.98 && c.g >= 0.98 && c.b >= 0.98 {
+            self.ink.with_alpha(c.a)
+        } else {
+            c
+        }
+    }
+
     pub fn begin_frame(&mut self, sharpness: &str) {
         self.hint_text = sharpness != "smooth";
+        self.text_shadow = sharpness == "crisp";
         self.clip_stack.borrow_mut().clear();
 
         let mut pm_opt = self.pixmap.borrow_mut();
@@ -917,6 +959,66 @@ impl NativeRenderer {
         );
     }
 
+    /// Fills a closed polygon (one anti-aliased path, so no seams between parts).
+    /// Fills a rounded rect (x, y, w, h, radius), as a ring when `inner` is given. The gap along
+    /// `hole` is painted dark here instead of being cut out.
+    pub fn fill_rounded_rect_cut(
+        &self,
+        outer: (f32, f32, f32, f32, f32),
+        inner: Option<(f32, f32, f32, f32, f32)>,
+        hole: &[(f32, f32)],
+        hole_w: f32,
+        color: Rgba,
+    ) {
+        let (x, y, w, h, rad) = outer;
+        match inner {
+            Some(i) => {
+                let line = i.0 - x;
+                let half = line * 0.5;
+                self.draw_rounded_rect(x + half, y + half, w - line, h - line, rad - half, line, color);
+            }
+            None => self.fill_rounded_rect(x, y, w, h, rad, color),
+        }
+        if let Some(&first) = hole.first() {
+            let mut edge = hole.to_vec();
+            edge.push(first);
+            self.draw_polyline(&edge, hole_w, Rgba::new(0.06, 0.07, 0.09, 0.6));
+        }
+    }
+
+    pub fn fill_polygon(&self, pts: &[(f32, f32)], color: Rgba) {
+        if pts.len() < 3 || color.a <= 0.001 {
+            return;
+        }
+        let mut pb = PathBuilder::new();
+        let (mut x0, mut y0, mut x1, mut y1) = (pts[0].0, pts[0].1, pts[0].0, pts[0].1);
+        pb.move_to(pts[0].0, pts[0].1);
+        for &(x, y) in &pts[1..] {
+            x0 = x0.min(x);
+            y0 = y0.min(y);
+            x1 = x1.max(x);
+            y1 = y1.max(y);
+            pb.line_to(x, y);
+        }
+        pb.close();
+        let Some(path) = pb.finish() else {
+            return;
+        };
+        let mut paint = Paint {
+            anti_alias: true,
+            ..Default::default()
+        };
+        paint.set_color(color.to_skia());
+        let tf = self.transform();
+        let s = self.scale;
+        self.ensure_pixmap();
+        self.with_clip_mask(x0 * s - 1.0, y0 * s - 1.0, x1 * s + 1.0, y1 * s + 1.0, |mask| {
+            if let Some(pm) = self.pixmap.borrow_mut().as_mut() {
+                pm.fill_path(&path, &paint, FillRule::Winding, tf, mask);
+            }
+        });
+    }
+
     pub fn fill_triangle(&self, p1: (f32, f32), p2: (f32, f32), p3: (f32, f32), color: Rgba) {
         if color.a <= 0.001 {
             return;
@@ -971,6 +1073,34 @@ impl NativeRenderer {
         self.clip_stack.borrow_mut().pop();
     }
 
+    /// Top Bar mode is Windows-only; kept for API parity with the Windows renderer.
+    pub fn push_opacity_layer(&self, _opacity: f32) {}
+
+    pub fn pop_layer(&self) {}
+
+    pub fn draw_bar(&mut self, _ambient_art: Option<&DecodedArt>, _ambient_opacity: f32) {}
+
+    pub fn push_bar_clip(&mut self) -> bool {
+        false
+    }
+
+    pub fn push_frame_clip(&mut self) -> bool {
+        false
+    }
+
+    pub fn sync_panel_backdrop(&mut self, _panels: [Option<((f32, f32, f32, f32, f32), f32)>; 2]) {}
+
+    pub fn draw_bar_block(
+        &mut self,
+        _x: f32,
+        _y: f32,
+        _w: f32,
+        _h: f32,
+        _ambient_art: Option<&DecodedArt>,
+        _ambient_opacity: f32,
+    ) {
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn draw_liquid_capsule(
         &mut self,
@@ -989,12 +1119,13 @@ impl NativeRenderer {
     ) {
         let rad = r.min(w * 0.5).min(h * 0.5).max(0.0);
         let s = self.scale;
+        let ambient_opacity = ambient_opacity * self.art_strength;
         self.ensure_pixmap();
 
         let preset_id = match preset {
             "crystal" => 1,
             "frosted" => 2,
-            "smoked" => 3,
+            "smoked" | "navy" | "pink" | "silver" | "custom" => 3,
             _ => 0,
         };
         let key = CapsuleCacheKey {
@@ -1061,7 +1192,7 @@ impl NativeRenderer {
                         match preset {
                             "crystal" => (glass_alpha + 0.16).clamp(0.45, 0.85),
                             "frosted" => (glass_alpha + 0.24).clamp(0.58, 0.92),
-                            "smoked" => (glass_alpha + 0.30).clamp(0.64, 0.94),
+                            "smoked" | "navy" | "pink" | "silver" | "custom" => (glass_alpha + 0.30).clamp(0.64, 0.94),
                             _ => (glass_alpha + 0.20).clamp(0.54, 0.90),
                         }
                     };
@@ -1085,6 +1216,13 @@ impl NativeRenderer {
                         0.07 * (1.0 - t_mix) + tint.b * t_mix * 0.65,
                         (a_base + 0.06).min(0.96),
                     );
+                    let (top_c, bot_c) = match self.tone {
+                        Some(t) => (
+                            t.with_alpha(top_c.a),
+                            Rgba::new(t.r * 0.74, t.g * 0.74, t.b * 0.74, bot_c.a),
+                        ),
+                        None => (top_c, bot_c),
+                    };
                     if let Some(grad) = LinearGradient::new(
                         Point::from_xy(lx, ly),
                         Point::from_xy(lx, ly + h),
@@ -1310,6 +1448,10 @@ impl NativeRenderer {
         });
     }
 
+    pub fn decode_icon(&mut self, bytes: &[u8]) -> Option<DecodedArt> {
+        self.decode_art(bytes)
+    }
+
     pub fn decode_art(&mut self, bytes: &[u8]) -> Option<DecodedArt> {
         let img = image::load_from_memory(bytes).ok()?;
         let rgba = img.to_rgba8();
@@ -1344,6 +1486,15 @@ impl NativeRenderer {
             image::imageops::FilterType::Triangle,
         );
         let tint = extract_dominant_tint(&tiny);
+        let luma = {
+            let n = (tiny.width() * tiny.height()).max(1) as f32;
+            tiny.pixels()
+                .map(|p| {
+                    (0.2126 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.0722 * p[2] as f32) / 255.0
+                })
+                .sum::<f32>()
+                / n
+        };
         let blurred = image::imageops::blur(&tiny, 2.2);
         let backdrop_pixmap = rgba_image_to_pixmap(&blurred)?;
 
@@ -1352,6 +1503,7 @@ impl NativeRenderer {
             art_pixmap,
             backdrop_pixmap,
             tint,
+            luma,
             is_placeholder_icon,
         })
     }
@@ -1815,6 +1967,73 @@ impl NativeRenderer {
         self.glyph_cache.insert(key, val);
     }
 
+    /// API parity with the Windows renderer (text here is already snapped to physical pixels).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_text_px(
+        &mut self,
+        text: &str,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        family: &str,
+        size: f32,
+        weight: u16,
+        color: Rgba,
+        align: TextAlign,
+        crisp_shadow: bool,
+    ) {
+        self.draw_text(
+            text,
+            x,
+            y,
+            w,
+            h,
+            family,
+            size,
+            weight,
+            color,
+            align,
+            crisp_shadow,
+        );
+    }
+
+    /// Physical pixels per DIP.
+    pub fn px_scale(&self) -> f32 {
+        self.scale.max(0.5)
+    }
+
+    /// API parity with the Windows renderer (text here is already snapped to physical pixels).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_text_line(
+        &mut self,
+        text: &str,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        family: &str,
+        size: f32,
+        weight: u16,
+        color: Rgba,
+        align: TextAlign,
+        crisp_shadow: bool,
+    ) {
+        self.draw_text(
+            text,
+            x,
+            y,
+            w,
+            h,
+            family,
+            size,
+            weight,
+            color,
+            align,
+            crisp_shadow,
+        );
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn draw_text(
         &mut self,
@@ -1833,6 +2052,8 @@ impl NativeRenderer {
         if text.is_empty() || w <= 1.0 || h <= 1.0 || color.a <= 0.001 {
             return;
         }
+        let color = self.ink(color);
+        let crisp_shadow = crisp_shadow && !color.is_dark();
         let scale = self.scale;
         let box_x = (x * scale).round();
         let box_y = (y * scale).round();

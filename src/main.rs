@@ -1,5 +1,6 @@
 // Rustamic (Dynamic Rust)
 // Copyright (C) 2026 AndrewNg (AndrewQng) <https://github.com/AndrewQng/DynamicRust>
+// GlassTopBar is a modified version of it (December 2026); CHANGES.md lists what is different.
 // SPDX-License-Identifier: GPL-3.0-only
 
 #![cfg_attr(
@@ -12,8 +13,13 @@
 mod audio;
 #[cfg(target_os = "windows")]
 mod backdrop;
+#[cfg(target_os = "windows")]
+mod clipboard_win;
 mod config;
+#[cfg(target_os = "windows")]
+mod cover;
 mod i18n;
+mod look;
 mod lyrics;
 #[cfg_attr(target_os = "linux", path = "linux/media.rs")]
 #[cfg_attr(target_os = "macos", path = "macos/media.rs")]
@@ -35,6 +41,20 @@ mod tray;
 mod ui;
 
 #[cfg(target_os = "windows")]
+mod topbar;
+mod reminders;
+mod widgets;
+#[cfg(target_os = "windows")]
+mod widgets_win;
+#[cfg(target_os = "windows")]
+mod kbd_win;
+#[cfg(target_os = "windows")]
+mod shell_win;
+#[cfg(target_os = "windows")]
+mod wpn_win;
+#[cfg(target_os = "windows")]
+mod notif_click;
+#[cfg(target_os = "windows")]
 mod win_app;
 
 #[cfg(target_os = "linux")]
@@ -47,6 +67,11 @@ mod macos_app;
 
 #[cfg(target_os = "windows")]
 fn main() {
+    // Helper process that turns the Windows toast banners back on if the app crashes.
+    if let Some(pid) = wpn_win::watchdog_arg() {
+        wpn_win::run_banner_watchdog(pid);
+        return;
+    }
     win_app::run();
 }
 

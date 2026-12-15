@@ -10,7 +10,7 @@ use windows::Win32::Media::Audio::Endpoints::{
     IAudioEndpointVolume, IAudioEndpointVolumeCallback, IAudioEndpointVolumeCallback_Impl,
 };
 use windows::Win32::Media::Audio::{
-    eCommunications, eConsole, eMultimedia, eRender, EDataFlow, ERole, IAudioCaptureClient,
+    eCapture, eCommunications, eConsole, eMultimedia, eRender, EDataFlow, ERole, IAudioCaptureClient,
     IAudioClient, IMMDevice, IMMDeviceCollection, IMMDeviceEnumerator, IMMNotificationClient,
     IMMNotificationClient_Impl, MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_SILENT,
     AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, AUDIO_VOLUME_NOTIFICATION_DATA,
@@ -194,6 +194,21 @@ fn looks_like_headphone(name: &str) -> bool {
 
 /// Enumerates all active audio playback (render) endpoints: speakers, headphones, monitors, Bluetooth.
 pub fn list_output_devices() -> Vec<AudioDevice> {
+    list_endpoints(eRender, eMultimedia)
+}
+
+/// Enumerates all active audio capture endpoints (microphones).
+pub fn list_input_devices() -> Vec<AudioDevice> {
+    list_endpoints(eCapture, eConsole)
+}
+
+/// Makes a capture endpoint (microphone) the Windows default for every role.
+pub fn set_default_input_device(device_id: &str) -> bool {
+    // The policy-config call is the same for render and capture endpoints.
+    set_default_output_device(device_id)
+}
+
+fn list_endpoints(flow: EDataFlow, role: ERole) -> Vec<AudioDevice> {
     unsafe {
         let _com = ComInitGuard::new();
         let Ok(enumerator): Result<IMMDeviceEnumerator, _> =
@@ -202,12 +217,12 @@ pub fn list_output_devices() -> Vec<AudioDevice> {
             return Vec::new();
         };
         let default_id = enumerator
-            .GetDefaultAudioEndpoint(eRender, eMultimedia)
+            .GetDefaultAudioEndpoint(flow, role)
             .ok()
             .map(|d| read_device_id(&d))
             .unwrap_or_default();
         let Ok(collection): Result<IMMDeviceCollection, _> =
-            enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)
+            enumerator.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE)
         else {
             return Vec::new();
         };
@@ -226,7 +241,7 @@ pub fn list_output_devices() -> Vec<AudioDevice> {
                 continue;
             }
             let is_default = !default_id.is_empty() && id == default_id;
-            let is_headphone = is_bluetooth || looks_like_headphone(&name);
+            let is_headphone = flow == eRender && (is_bluetooth || looks_like_headphone(&name));
             devices.push(AudioDevice {
                 id,
                 name,
@@ -235,11 +250,13 @@ pub fn list_output_devices() -> Vec<AudioDevice> {
                 is_bluetooth,
             });
         }
-        // Keep active device easy to spot while preserving stable alphabetical order
+        // Fixed alphabetical order: switching the device must not move rows around
+        // (the active one is marked in the list instead).
         devices.sort_by(|a, b| {
-            b.is_default
-                .cmp(&a.is_default)
-                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            a.name
+                .to_lowercase()
+                .cmp(&b.name.to_lowercase())
+                .then_with(|| a.id.cmp(&b.id))
         });
         devices
     }
@@ -354,13 +371,29 @@ fn with_endpoint<F, R>(f: F) -> Result<R, String>
 where
     F: FnOnce(&IAudioEndpointVolume) -> Result<R, String>,
 {
+    with_endpoint_of(eRender, eMultimedia, f)
+}
+
+/// Default recording device (microphone) volume control. Only the volume control is opened,
+/// never an audio stream, so nothing is recorded.
+fn with_mic_endpoint<F, R>(f: F) -> Result<R, String>
+where
+    F: FnOnce(&IAudioEndpointVolume) -> Result<R, String>,
+{
+    with_endpoint_of(eCapture, eConsole, f)
+}
+
+fn with_endpoint_of<F, R>(flow: EDataFlow, role: ERole, f: F) -> Result<R, String>
+where
+    F: FnOnce(&IAudioEndpointVolume) -> Result<R, String>,
+{
     unsafe {
         let _com = ComInitGuard::new();
         let enumerator: IMMDeviceEnumerator =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
                 .map_err(|e| format!("CoCreateInstance failed: {e}"))?;
         let device = enumerator
-            .GetDefaultAudioEndpoint(eRender, eMultimedia)
+            .GetDefaultAudioEndpoint(flow, role)
             .map_err(|e| format!("GetDefaultAudioEndpoint failed: {e}"))?;
         let endpoint: IAudioEndpointVolume = device
             .Activate(CLSCTX_ALL, None)
@@ -407,6 +440,50 @@ pub fn adjust_volume(delta: i32) -> Result<VolumeState, String> {
 
 pub fn toggle_mute() -> Result<VolumeState, String> {
     with_endpoint(|ep| unsafe {
+        let muted = ep.GetMute().map_err(|e| e.to_string())?.as_bool();
+        ep.SetMute(!muted, &APP_AUDIO_CTX_GUID)
+            .map_err(|e| e.to_string())?;
+        let scalar = ep
+            .GetMasterVolumeLevelScalar()
+            .map_err(|e| e.to_string())?;
+        Ok(VolumeState {
+            level: (scalar * 100.0).round().clamp(0.0, 100.0) as u32,
+            muted: !muted,
+        })
+    })
+}
+
+pub fn get_mic_volume() -> Result<VolumeState, String> {
+    with_mic_endpoint(|ep| unsafe {
+        let scalar = ep
+            .GetMasterVolumeLevelScalar()
+            .map_err(|e| e.to_string())?;
+        let muted = ep.GetMute().map_err(|e| e.to_string())?.as_bool();
+        Ok(VolumeState {
+            level: (scalar * 100.0).round().clamp(0.0, 100.0) as u32,
+            muted,
+        })
+    })
+}
+
+pub fn set_mic_volume(level: u32) -> Result<VolumeState, String> {
+    let clamped = level.min(100);
+    with_mic_endpoint(|ep| unsafe {
+        ep.SetMasterVolumeLevelScalar((clamped as f32) / 100.0, &APP_AUDIO_CTX_GUID)
+            .map_err(|e| e.to_string())?;
+        if clamped > 0 {
+            let _ = ep.SetMute(false, &APP_AUDIO_CTX_GUID);
+        }
+        let muted = ep.GetMute().map_err(|e| e.to_string())?.as_bool();
+        Ok(VolumeState {
+            level: clamped,
+            muted,
+        })
+    })
+}
+
+pub fn toggle_mic_mute() -> Result<VolumeState, String> {
+    with_mic_endpoint(|ep| unsafe {
         let muted = ep.GetMute().map_err(|e| e.to_string())?.as_bool();
         ep.SetMute(!muted, &APP_AUDIO_CTX_GUID)
             .map_err(|e| e.to_string())?;

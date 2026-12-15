@@ -4,7 +4,7 @@ use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use windows::core::{Interface, PCWSTR};
 use windows::Foundation::Numerics::Matrix3x2;
-use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Foundation::{CloseHandle, BOOL, HANDLE, HWND, RECT, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
     D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP,
@@ -12,21 +12,23 @@ use windows::Win32::Graphics::Direct2D::Common::{
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateDevice, ID2D1Bitmap, ID2D1Bitmap1, ID2D1BitmapBrush, ID2D1Device, ID2D1DeviceContext,
-    ID2D1Factory, ID2D1Factory1, ID2D1GradientStopCollection, ID2D1LinearGradientBrush,
+    ID2D1Factory, ID2D1Factory1, ID2D1Geometry, ID2D1GradientStopCollection, ID2D1LinearGradientBrush,
     ID2D1RadialGradientBrush, ID2D1RenderTarget, ID2D1SolidColorBrush,
     D2D1_BITMAP_BRUSH_PROPERTIES, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
     D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
-    D2D1_CAP_STYLE_ROUND, D2D1_CREATION_PROPERTIES, D2D1_DEBUG_LEVEL_NONE,
-    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE,
+    D2D1_CAP_STYLE_ROUND, D2D1_COMBINE_MODE_EXCLUDE, D2D1_CREATION_PROPERTIES, D2D1_DEBUG_LEVEL_NONE,
+    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_NONE,
+    D2D1_ELLIPSE,
     D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
     D2D1_LINE_JOIN_ROUND, D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT,
-    D2D1_STROKE_STYLE_PROPERTIES, D2D1_TEXT_ANTIALIAS_MODE_DEFAULT,
+    D2D1_STROKE_STYLE_PROPERTIES,
     D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1_THREADING_MODE_SINGLE_THREADED,
 };
-use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-    D3D11_SDK_VERSION,
+    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Query,
+    D3D11_ASYNC_GETDATA_DONOTFLUSH, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_QUERY_DESC,
+    D3D11_QUERY_EVENT, D3D11_SDK_VERSION,
 };
 use windows::Win32::Graphics::DirectComposition::{
     DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
@@ -44,7 +46,8 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory2, IDXGIDevice, IDXGIDevice3, IDXGIFactory2, IDXGISurface, IDXGISwapChain1,
+    CreateDXGIFactory2, IDXGIDevice, IDXGIDevice1, IDXGIDevice3, IDXGISwapChain2,
+    DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT, IDXGIFactory2, IDXGISurface, IDXGISwapChain1,
     DXGI_CREATE_FACTORY_FLAGS, DXGI_PRESENT_PARAMETERS, DXGI_SCALING_STRETCH,
     DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
@@ -58,7 +61,7 @@ use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 static FONT_INTER: &[u8] = include_bytes!("../fonts/Inter.ttf");
 static FONT_JAKARTA: &[u8] = include_bytes!("../fonts/PlusJakartaSans.ttf");
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Rgba {
     pub r: f32,
     pub g: f32,
@@ -102,6 +105,11 @@ impl Rgba {
             b: self.b,
             a: self.a.clamp(0.0, 1.0),
         }
+    }
+
+    /// Too dark for a black shadow under it.
+    pub fn is_dark(self) -> bool {
+        0.299 * self.r + 0.587 * self.g + 0.114 * self.b < 0.35
     }
 
     pub fn rgb_key(self) -> u32 {
@@ -169,6 +177,8 @@ pub struct DecodedArt {
     pub backdrop_h: f32,
     pub content_rect: D2D_RECT_F,
     pub tint: Rgba,
+    /// Mean luminance (0..1) of the image, used to keep white text readable over a bright art tint.
+    pub luma: f32,
     /// True when the image is a square icon with transparent corners (e.g. Chrome/Edge fallback logo).
     pub is_placeholder_icon: bool,
 }
@@ -181,6 +191,8 @@ struct CapsuleStopKey {
     is_studio: bool,
     has_live_blur: bool,
     tint_rgb: u32,
+    tone_rgb: u32,
+    art_q: u8,
 }
 
 /// Cached Direct2D gradient BRUSHES reused across 240Hz frames (ZERO per-frame COM allocs!).
@@ -225,6 +237,11 @@ pub struct NativeRenderer {
     swap_chain: IDXGISwapChain1,
     backdrop: Option<CompositionBackdrop>,
     dcomp_fallback: Option<(IDCompositionDevice, IDCompositionTarget, IDCompositionVisual)>,
+    ink: Rgba,
+    tone: Option<Rgba>,
+    art_strength: f32,
+    /// Soft shadow under the Top Bar text (the "Text shadow" setting).
+    pub text_shadow: bool,
     dwrite: IDWriteFactory,
     fonts_loaded: bool,
     _font_loader: Option<IDWriteInMemoryFontFileLoader>,
@@ -237,18 +254,272 @@ pub struct NativeRenderer {
     btn_brushes: HashMap<GlassBtnKey, (ID2D1LinearGradientBrush, ID2D1LinearGradientBrush)>,
     format_cache: HashMap<TextFormatKey, IDWriteTextFormat>,
     width_cache: HashMap<u64, f32>,
+    /// `fill_rounded_rect_cut` shapes already cut, by what they were cut from.
+    cut_cache: std::cell::RefCell<HashMap<u64, ID2D1Geometry>>,
     /// Tracks previous two frames' dirty rects (BufferCount: 2 flip-sequential) for clipped Clear & Present1.
     prev_dirty_rect: Option<RECT>,
     prev2_dirty_rect: Option<RECT>,
     full_present_countdown: u8,
+    /// Vertical blanks each frame stays on screen (`set_present_interval`).
+    present_interval: u32,
+    /// How long the display may go on showing the frame before the last one.
+    panel_hold: std::time::Duration,
+    /// Top Bar mode: full-width glass bar drawn behind the Island + horizontal Island shift (DIPs).
+    bar: Option<BarSpec>,
+    bar_brushes: Option<CapsuleBrushCache>,
+    island_dx: f32,
+    /// Region cleared by the current frame's `begin_frame` (`None` = whole surface).
+    frame_clip: Option<D2D_RECT_F>,
+    /// Identity of the album art / tint last painted into the bar (repaint whole bar on change).
+    bar_art_key: (usize, u32, u32),
     pub device_lost: bool,
     pub phys_w: u32,
     pub phys_h: u32,
     pub dpi: f32,
+    presenter: Presenter,
+    /// The swap chain's frame latency waitable object (`frame_slot`).
+    frame_wait: Option<HANDLE>,
+    /// The display has taken the last frame: the next may be drawn (since when it has waited).
+    frame_slot: bool,
+    slot_wait_since: Option<std::time::Instant>,
+    /// Popup blur panel: asked for by the frame being drawn, of the newest frame the GPU finished
+    /// (and when), of the one before it, and of those it is still drawing (`pump_panel`).
+    panel_want: PanelPlaces,
+    panel_shown: PanelPlaces,
+    panel_before: Option<(PanelPlaces, std::time::Instant)>,
+    panel_queue: std::collections::VecDeque<(PanelPlaces, Option<ID3D11Query>)>,
+    /// Finished queries, used again.
+    panel_queries: Vec<ID3D11Query>,
+}
+
+/// Where the popup blur panel goes: (x, y, w, h, radius) in Island canvas DIPs, and its opacity.
+pub type PanelPlace = Option<((f32, f32, f32, f32, f32), f32)>;
+/// The open popup's panel, and the notification card's.
+type PanelPlaces = [PanelPlace; 2];
+
+/// The part of the popup blur panel inside both places.
+fn panel_inside_both(a: PanelPlace, b: PanelPlace) -> PanelPlace {
+    let ((ax, ay, aw, ah, ar), ao) = a?;
+    let ((bx, by, bw, bh, br), bo) = b?;
+    let (x, y) = (ax.max(bx), ay.max(by));
+    let (w, h) = ((ax + aw).min(bx + bw) - x, (ay + ah).min(by + bh) - y);
+    (w > 0.0 && h > 0.0).then(|| ((x, y, w, h, ar.max(br)), ao.min(bo)))
+}
+
+/// A frame handed to the present thread: the dirty rect (`None` = whole surface) and vsync.
+struct PresentJob {
+    dirty: Option<RECT>,
+    sync: u32,
+}
+
+struct PresentState {
+    job: Option<PresentJob>,
+    /// A frame is queued or being presented: the back buffer isn't ours to draw into yet.
+    busy: bool,
+    quit: bool,
+}
+
+struct PresentShared {
+    state: std::sync::Mutex<PresentState>,
+    cv: std::sync::Condvar,
+    lost: std::sync::atomic::AtomicBool,
+}
+
+struct SendSwapChain(IDXGISwapChain1);
+// SAFETY: the swap chain is only presented on the present thread, and only while the UI thread
+// leaves the device alone (it waits for `busy` to clear); the D3D device is multithread-protected.
+unsafe impl Send for SendSwapChain {}
+
+/// Presents frames on its own thread. `Present` can block for a long time when the GPU is
+/// swamped (half a second while Windows switches the Bluetooth radio): there it held up the UI
+/// thread, so clicks and hovers froze. Now the UI thread keeps handling input and simply draws
+/// the next frame once the previous one is out.
+struct Presenter {
+    shared: std::sync::Arc<PresentShared>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    /// Presents inline if the thread couldn't be started.
+    swap_chain: IDXGISwapChain1,
+}
+
+impl Presenter {
+    fn new(swap_chain: &IDXGISwapChain1, hwnd: HWND) -> Self {
+        let shared = std::sync::Arc::new(PresentShared {
+            state: std::sync::Mutex::new(PresentState {
+                job: None,
+                busy: false,
+                quit: false,
+            }),
+            cv: std::sync::Condvar::new(),
+            lost: std::sync::atomic::AtomicBool::new(false),
+        });
+        let sh = shared.clone();
+        let sc = SendSwapChain(swap_chain.clone());
+        let hwnd_raw = hwnd.0 as isize;
+        let thread = std::thread::Builder::new()
+            .name("present".to_string())
+            .stack_size(256 * 1024)
+            .spawn(move || Self::run(sh, sc, hwnd_raw))
+            .ok();
+        Self {
+            shared,
+            thread,
+            swap_chain: swap_chain.clone(),
+        }
+    }
+
+    fn is_lost(code: i32) -> bool {
+        const D2DERR_RECREATE_TARGET: i32 = 0x8899_000Cu32 as i32;
+        const DXGI_ERROR_DEVICE_REMOVED: i32 = 0x887A_0005u32 as i32;
+        const DXGI_ERROR_DEVICE_RESET: i32 = 0x887A_0007u32 as i32;
+        matches!(
+            code,
+            D2DERR_RECREATE_TARGET | DXGI_ERROR_DEVICE_REMOVED | DXGI_ERROR_DEVICE_RESET
+        )
+    }
+
+    /// Presents `job`; true if the device is gone.
+    fn present(sc: &IDXGISwapChain1, job: PresentJob) -> bool {
+        let hr = unsafe {
+            match job.dirty {
+                Some(mut d) => {
+                    let params = DXGI_PRESENT_PARAMETERS {
+                        DirtyRectsCount: 1,
+                        pDirtyRects: &mut d,
+                        pScrollRect: std::ptr::null_mut(),
+                        pScrollOffset: std::ptr::null_mut(),
+                    };
+                    let hr1 = sc.Present1(job.sync, Default::default(), &params);
+                    if hr1.is_err() && !Self::is_lost(hr1.0) {
+                        sc.Present(job.sync, Default::default())
+                    } else {
+                        hr1
+                    }
+                }
+                None => sc.Present(job.sync, Default::default()),
+            }
+        };
+        Self::is_lost(hr.0)
+    }
+
+    fn run(sh: std::sync::Arc<PresentShared>, sc: SendSwapChain, hwnd_raw: isize) {
+        loop {
+            let job = {
+                let Ok(mut st) = sh.state.lock() else { return };
+                loop {
+                    if st.quit {
+                        return;
+                    }
+                    if let Some(j) = st.job.take() {
+                        break j;
+                    }
+                    st = match sh.cv.wait(st) {
+                        Ok(g) => g,
+                        Err(_) => return,
+                    };
+                }
+            };
+            if Self::present(&sc.0, job) {
+                sh.lost.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            if let Ok(mut st) = sh.state.lock() {
+                st.busy = false;
+            }
+            sh.cv.notify_all();
+            // Wake the UI thread: it may be waiting to draw the next frame.
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                    HWND(hwnd_raw as *mut _),
+                    windows::Win32::UI::WindowsAndMessaging::WM_NULL,
+                    windows::Win32::Foundation::WPARAM(0),
+                    windows::Win32::Foundation::LPARAM(0),
+                );
+            }
+        }
+    }
+
+    fn busy(&self) -> bool {
+        self.shared.state.lock().map(|s| s.busy).unwrap_or(false)
+    }
+
+    fn submit(&self, job: PresentJob) {
+        if self.thread.is_none() {
+            if Self::present(&self.swap_chain, job) {
+                self.shared.lost.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            return;
+        }
+        if let Ok(mut st) = self.shared.state.lock() {
+            st.job = Some(job);
+            st.busy = true;
+        }
+        self.shared.cv.notify_all();
+    }
+
+    /// Blocks until the last frame is out (before resizing / trimming the device).
+    fn wait_idle(&self) {
+        let Ok(mut st) = self.shared.state.lock() else { return };
+        while st.busy && !st.quit {
+            st = match self.shared.cv.wait(st) {
+                Ok(g) => g,
+                Err(_) => return,
+            };
+        }
+    }
+}
+
+impl Drop for Presenter {
+    fn drop(&mut self) {
+        if let Ok(mut st) = self.shared.state.lock() {
+            st.quit = true;
+        }
+        self.shared.cv.notify_all();
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// Static full-width bar bubble (Top Bar mode), in canvas DIPs. Drawn with the exact same
+/// liquid-glass capsule + real-time backdrop blur as the Island itself.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BarSpec {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub r: f32,
+    /// Shift applied to all Island drawing so the (unchanged) Island UI sits centered.
+    pub island_dx: f32,
+    pub preset: String,
+    pub glass_alpha: f32,
+    pub specular: f32,
+    pub shadow: f32,
+}
+
+/// Presets over the strongly blurred backdrop (the coloured ones are tinted Smoked glass).
+fn preset_blurs(preset: &str) -> bool {
+    !matches!(preset, "liquid" | "crystal")
+}
+
+fn translation(dx: f32) -> Matrix3x2 {
+    Matrix3x2 {
+        M11: 1.0,
+        M12: 0.0,
+        M21: 0.0,
+        M22: 1.0,
+        M31: dx,
+        M32: 0.0,
+    }
 }
 
 impl Drop for NativeRenderer {
     fn drop(&mut self) {
+        self.presenter.wait_idle();
+        if let Some(h) = self.frame_wait.take() {
+            unsafe {
+                let _ = CloseHandle(h);
+            }
+        }
         if let Some(loader) = self._font_loader.take() {
             unsafe {
                 if let Ok(factory5) = self.dwrite.cast::<IDWriteFactory5>() {
@@ -301,20 +572,34 @@ impl NativeRenderer {
         unsafe {
             let mut d3d_device = None;
             let mut d3d_context = None;
-            D3D11CreateDevice(
-                None,
-                D3D_DRIVER_TYPE_HARDWARE,
-                None,
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                None,
-                D3D11_SDK_VERSION,
-                Some(&mut d3d_device),
-                None,
-                Some(&mut d3d_context),
-            )
+            let mut create = |driver| {
+                D3D11CreateDevice(
+                    None,
+                    driver,
+                    None,
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    None,
+                    D3D11_SDK_VERSION,
+                    Some(&mut d3d_device),
+                    None,
+                    Some(&mut d3d_context),
+                )
+            };
+            // No usable GPU driver (virtual machine, driver being installed): draw on the CPU.
+            create(D3D_DRIVER_TYPE_HARDWARE)
+            .or_else(|_| create(D3D_DRIVER_TYPE_WARP))
             .map_err(|e| format!("D3D11CreateDevice failed: {e}"))?;
             let d3d_device = d3d_device.ok_or("No D3D11 device")?;
             let d3d_context = d3d_context.ok_or("No D3D11 immediate context")?;
+            // Frames are presented on their own thread (`Presenter`).
+            if let Ok(mt) = d3d_context.cast::<ID3D11Multithread>() {
+                let _ = mt.SetMultithreadProtected(true);
+            }
+            // One frame in flight: a frame shows as soon as the display can take it (no queue of
+            // stale frames), and drawing paces itself to the display.
+            if let Ok(d1) = d3d_device.cast::<IDXGIDevice1>() {
+                let _ = d1.SetMaximumFrameLatency(1);
+            }
             let dxgi_device: IDXGIDevice = d3d_device
                 .cast()
                 .map_err(|e| format!("Cast IDXGIDevice failed: {e}"))?;
@@ -358,12 +643,19 @@ impl NativeRenderer {
                 Scaling: DXGI_SCALING_STRETCH,
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
                 AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
-                Flags: 0,
+                Flags: DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32,
             };
 
             let swap_chain = dxgi_factory
                 .CreateSwapChainForComposition(&d3d_device, &sc_desc, None)
                 .map_err(|e| format!("CreateSwapChainForComposition failed: {e}"))?;
+            // Signalled each time the display has taken the last frame: the next one is drawn
+            // then, so frames follow the display's refreshes.
+            let frame_wait = swap_chain.cast::<IDXGISwapChain2>().ok().and_then(|sc2| {
+                let _ = sc2.SetMaximumFrameLatency(1);
+                let h = sc2.GetFrameLatencyWaitableObject();
+                (!h.is_invalid()).then_some(h)
+            });
 
             // Prefer Windows.UI.Composition for REAL-TIME 240Hz GPU Gaussian-blurred rounded backdrop!
             // Fall back cleanly to classic IDCompositionDevice if unavailable on legacy Windows builds.
@@ -412,6 +704,7 @@ impl NativeRenderer {
             )
             .ok();
 
+            let presenter = Presenter::new(&swap_chain, hwnd);
             let mut renderer = Self {
                 _d3d_device: d3d_device,
                 d3d_context,
@@ -434,13 +727,34 @@ impl NativeRenderer {
                 btn_brushes: HashMap::with_capacity(16),
                 format_cache: HashMap::with_capacity(24),
                 width_cache: HashMap::with_capacity(64),
+                cut_cache: Default::default(),
                 prev_dirty_rect: None,
                 prev2_dirty_rect: None,
                 full_present_countdown: 2,
+                present_interval: 1,
+                panel_hold: std::time::Duration::from_millis(16),
+                bar: None,
+                bar_brushes: None,
+                island_dx: 0.0,
+                ink: Rgba::new(1.0, 1.0, 1.0, 1.0),
+                tone: None,
+                art_strength: 1.0,
+                text_shadow: true,
+                frame_clip: None,
+                bar_art_key: (0, 0, 0),
                 device_lost: false,
                 phys_w,
                 phys_h,
                 dpi,
+                presenter,
+                frame_wait,
+                frame_slot: false,
+                slot_wait_since: None,
+                panel_want: [None; 2],
+                panel_shown: [None; 2],
+                panel_before: None,
+                panel_queue: std::collections::VecDeque::new(),
+                panel_queries: Vec::new(),
             };
             renderer.bind_swapchain_target()?;
             Ok(renderer)
@@ -479,6 +793,7 @@ impl NativeRenderer {
         if w == self.phys_w && h == self.phys_h && (dpi - self.dpi).abs() < 0.1 {
             return;
         }
+        self.presenter.wait_idle();
         self.phys_w = w;
         self.phys_h = h;
         self.dpi = dpi;
@@ -490,7 +805,13 @@ impl NativeRenderer {
             self.dc.SetTarget(None);
             if self
                 .swap_chain
-                .ResizeBuffers(2, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, Default::default())
+                .ResizeBuffers(
+                    2,
+                    w,
+                    h,
+                    DXGI_FORMAT_B8G8R8A8_UNORM,
+                    DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
+                )
                 .is_ok()
             {
                 let _ = self.bind_swapchain_target();
@@ -516,11 +837,261 @@ impl NativeRenderer {
         opacity: f32,
     ) {
         let scale = (self.dpi / 96.0).max(1.0);
+        let dx = self.island_dx;
         if let Some(ref mut b) = self.backdrop {
-            let frosted = preset == "frosted" || preset == "smoked";
+            let frosted = preset_blurs(preset);
             b.set_frosted_mode(frosted);
-            b.update_capsule(x, y, w, h, r, scale, opacity);
+            b.update_capsule(x + dx, y, w, h, r, scale, opacity);
         }
+    }
+
+    /// Enables/updates/disables the Top Bar bubble. Any change forces a full repaint.
+    pub fn set_bar(&mut self, bar: Option<BarSpec>) {
+        if self.bar != bar {
+            self.bar = bar;
+            self.full_present_countdown = 2;
+            self.prev_dirty_rect = None;
+            self.prev2_dirty_rect = None;
+        }
+    }
+
+    /// Draws the Top Bar bubble (clipped to the region cleared this frame) with the same album-art
+    /// ambient tint as the Island, then switches the device context into the shifted Island space.
+    /// Must be called right after `begin_frame`, before any Island drawing.
+    pub fn draw_bar(&mut self, ambient_art: Option<&DecodedArt>, ambient_opacity: f32) {
+        let mut clip = self.frame_clip;
+        let scale = (self.dpi / 96.0).max(1.0);
+        if self.bar.is_some() {
+            let art_key = (
+                ambient_art.map_or(0, |a| a as *const DecodedArt as usize),
+                ambient_art.map_or(0, |a| a.tint.rgb_key()),
+                ambient_opacity.to_bits(),
+            );
+            if art_key != self.bar_art_key {
+                // New song / tint: repaint the whole bar (nothing else is drawn yet this frame).
+                self.bar_art_key = art_key;
+                if clip.is_some() {
+                    unsafe {
+                        self.dc.Clear(Some(&D2D1_COLOR_F {
+                            r: 0.0,
+                            g: 0.0,
+                            b: 0.0,
+                            a: 0.0,
+                        }));
+                    }
+                    clip = None;
+                }
+                self.full_present_countdown = 2;
+            }
+        }
+        let Some(b) = self.bar.clone() else {
+            self.island_dx = 0.0;
+            if let Some(ref mut bd) = self.backdrop {
+                bd.update_bar(None, scale);
+            }
+            return;
+        };
+        if let Some(ref mut bd) = self.backdrop {
+            let frosted = preset_blurs(&b.preset);
+            bd.set_frosted_mode(frosted);
+            bd.update_bar(Some((b.x, b.y, b.w, b.h, b.r)), scale);
+        }
+        unsafe {
+            if let Some(c) = clip {
+                self.dc.PushAxisAlignedClip(
+                    &c,
+                    windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_ALIASED,
+                );
+            }
+        }
+        // Separate brush cache so bar & Island (different opacities) never thrash each other.
+        std::mem::swap(&mut self.capsule_brushes, &mut self.bar_brushes);
+        self.draw_liquid_capsule(
+            b.x,
+            b.y,
+            b.w,
+            b.h,
+            b.r,
+            &b.preset,
+            b.glass_alpha,
+            b.specular,
+            b.shadow,
+            false,
+            ambient_art,
+            ambient_opacity,
+        );
+        std::mem::swap(&mut self.capsule_brushes, &mut self.bar_brushes);
+        unsafe {
+            if clip.is_some() {
+                self.dc.PopAxisAlignedClip();
+            }
+            self.island_dx = b.island_dx;
+            self.dc.SetTransform(&translation(b.island_dx));
+        }
+    }
+
+    /// Clips drawing to the region cleared this frame (window DIPs), so overlays outside the
+    /// Island never stack on stale pixels. Returns `false` (nothing pushed) for a full clear.
+    pub fn push_frame_clip(&mut self) -> bool {
+        let Some(c) = self.frame_clip else {
+            return false;
+        };
+        unsafe {
+            self.dc.SetTransform(&translation(0.0));
+            self.dc.PushAxisAlignedClip(
+                &c,
+                windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_ALIASED,
+            );
+            self.dc.SetTransform(&translation(self.island_dx));
+        }
+        true
+    }
+
+    /// Blur panels (popup, notification card) for the frame being drawn. Windows moves a panel at
+    /// once but shows the frame only when the GPU has drawn it, so the panels wait for that
+    /// (`pump_panel`): moved right away they ran ahead of the glass.
+    pub fn sync_panel_backdrop(&mut self, panels: [PanelPlace; 2]) {
+        self.panel_want = panels.map(|p| p.filter(|&(_, op)| op > 0.005));
+    }
+
+    /// Notes where this frame wants the blur panel, if that changed. Call after the frame's drawing.
+    fn queue_panel(&mut self) {
+        let last = self.panel_queue.back().map_or(self.panel_shown, |f| f.0);
+        if self.panel_want == last {
+            return;
+        }
+        let query = self.panel_queries.pop().or_else(|| {
+            let desc = D3D11_QUERY_DESC {
+                Query: D3D11_QUERY_EVENT,
+                MiscFlags: 0,
+            };
+            let mut q = None;
+            unsafe { self._d3d_device.CreateQuery(&desc, Some(&mut q)).ok()? };
+            q
+        });
+        if let Some(ref q) = query {
+            unsafe { self.d3d_context.End(q) };
+        }
+        self.panel_queue.push_back((self.panel_want, query));
+    }
+
+    /// Moves the popup blur panel to the newest frame the GPU has finished. The display may still
+    /// show the one before for a frame, so until then it stays inside both: blur outside the glass
+    /// is seen, a frame's worth missing at the edge is not. True while there is more to come: call
+    /// again in a moment.
+    pub fn pump_panel(&mut self) -> bool {
+        if self.panel_queue.is_empty() && self.panel_before.is_none() {
+            return false;
+        }
+        // The present thread holds the device while it presents.
+        if self.presenter.busy() {
+            return true;
+        }
+        while let Some((_, query)) = self.panel_queue.front() {
+            let done = query.as_ref().is_none_or(|q| {
+                let mut done = BOOL(0);
+                let got = unsafe {
+                    self.d3d_context.GetData(
+                        q,
+                        Some((&mut done as *mut BOOL).cast()),
+                        std::mem::size_of::<BOOL>() as u32,
+                        D3D11_ASYNC_GETDATA_DONOTFLUSH.0 as u32,
+                    )
+                };
+                got.is_err() || done.as_bool()
+            });
+            if !done {
+                break;
+            }
+            if let Some((place, query)) = self.panel_queue.pop_front() {
+                let before = std::mem::replace(&mut self.panel_shown, place);
+                self.panel_before = Some((before, std::time::Instant::now()));
+                self.panel_queries.extend(query);
+            }
+        }
+        if self.panel_before.is_some_and(|(_, at)| at.elapsed() >= self.panel_hold) {
+            self.panel_before = None;
+        }
+        let scale = (self.dpi / 96.0).max(1.0);
+        let dx = self.island_dx;
+        if let Some(ref mut b) = self.backdrop {
+            for (i, &shown) in self.panel_shown.iter().enumerate() {
+                let place = match self.panel_before {
+                    Some((before, _)) => panel_inside_both(before[i], shown),
+                    None => shown,
+                };
+                b.update_panel(
+                    i,
+                    place.map(|((x, y, w, h, r), _)| (x + dx, y, w, h, r)),
+                    scale,
+                    place.map_or(0.0, |(_, op)| op),
+                );
+            }
+        }
+        !self.panel_queue.is_empty() || self.panel_before.is_some()
+    }
+
+    /// Top Bar: clips drawing to the bar bubble ∩ the region cleared this frame (so widgets drawn
+    /// inside the bar never stack on stale pixels). Returns `false` (nothing pushed) without a bar.
+    pub fn push_bar_clip(&mut self) -> bool {
+        let Some(ref b) = self.bar else {
+            return false;
+        };
+        let mut c = D2D_RECT_F {
+            left: b.x,
+            top: b.y,
+            right: b.x + b.w,
+            bottom: b.y + b.h,
+        };
+        if let Some(f) = self.frame_clip {
+            c.left = c.left.max(f.left);
+            c.top = c.top.max(f.top);
+            c.right = c.right.min(f.right).max(c.left);
+            c.bottom = c.bottom.min(f.bottom).max(c.top);
+        }
+        unsafe {
+            // The clip is given in window DIPs (before the Island shift).
+            self.dc.SetTransform(&translation(0.0));
+            self.dc.PushAxisAlignedClip(
+                &c,
+                windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_ALIASED,
+            );
+            self.dc.SetTransform(&translation(self.island_dx));
+        }
+        true
+    }
+
+    /// Top Bar: a small pill inside the bar, drawn with the bar's own liquid-glass settings
+    /// (preset, opacity, specular, shadow) and album-art tint. Island canvas DIPs.
+    pub fn draw_bar_block(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        ambient_art: Option<&DecodedArt>,
+        ambient_opacity: f32,
+    ) {
+        let Some(b) = self.bar.clone() else {
+            return;
+        };
+        std::mem::swap(&mut self.capsule_brushes, &mut self.bar_brushes);
+        self.draw_liquid_capsule(
+            x,
+            y,
+            w,
+            h,
+            h * 0.5,
+            &b.preset,
+            b.glass_alpha,
+            b.specular,
+            // Softer than the bar's own shadow so it stays inside the bar bubble.
+            b.shadow * 0.6,
+            false,
+            ambient_art,
+            ambient_opacity,
+        );
+        std::mem::swap(&mut self.capsule_brushes, &mut self.bar_brushes);
     }
 
     /// Lightweight stall-free cleanup safe to call while music/lyrics are playing
@@ -534,7 +1105,17 @@ impl NativeRenderer {
 
     /// Releases Direct2D/WIC caches, clears D3D11 immediate context bindings, and calls IDXGIDevice3::Trim()
     /// to reclaim GPU staging buffers & driver working-set RAM when genuinely idle/paused.
+    /// The previous frame is still on its way to the screen: don't draw yet (the present thread
+    /// wakes the window when it's done). Also picks up a device loss it ran into.
+    pub fn present_busy(&mut self) -> bool {
+        if self.presenter.shared.lost.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            self.device_lost = true;
+        }
+        self.presenter.busy()
+    }
+
     pub fn trim_gpu_memory(&mut self) {
+        self.presenter.wait_idle();
         self.format_cache.clear();
         self.format_cache.shrink_to_fit();
         self.width_cache.clear();
@@ -542,6 +1123,7 @@ impl NativeRenderer {
         self.btn_brushes.clear();
         self.btn_brushes.shrink_to_fit();
         self.capsule_brushes = None;
+        self.bar_brushes = None;
         self.glass_panel_brushes = None;
         self.wic = None;
         unsafe {
@@ -561,14 +1143,46 @@ impl NativeRenderer {
         }
     }
 
-    pub fn begin_frame(&self, sharpness: &str) {
+    /// Colour of every white text and icon, the user's choice (set before each frame).
+    pub fn set_ink(&mut self, c: Rgba) {
+        self.ink = c;
+    }
+
+    /// Glass colour of a coloured preset (`None` = the plain one's tint) and how strongly the album
+    /// art colours the glass (1.0 = normal), set before each frame. A change repaints everything
+    /// once; the glass brushes are only rebuilt then.
+    pub fn set_tone(&mut self, tone: Option<Rgba>, art_strength: f32) {
+        if self.tone != tone || self.art_strength != art_strength {
+            self.tone = tone;
+            self.art_strength = art_strength;
+            self.full_present_countdown = 2;
+            self.prev_dirty_rect = None;
+            self.prev2_dirty_rect = None;
+        }
+    }
+
+    /// `c` in the user's text colour when it is white (its opacity stays); other colours (accent,
+    /// warnings, battery) are left alone.
+    pub fn ink(&self, c: Rgba) -> Rgba {
+        if c.r >= 0.98 && c.g >= 0.98 && c.b >= 0.98 {
+            self.ink.with_alpha(c.a)
+        } else {
+            c
+        }
+    }
+
+    pub fn begin_frame(&mut self, sharpness: &str) {
+        self.text_shadow = sharpness == "crisp";
+        self.frame_clip = self.begin_frame_clear();
+        self.island_dx = 0.0;
+    }
+
+    /// Clears the frame; returns the clip that was cleared (`None` = whole surface).
+    fn begin_frame_clear(&self) -> Option<D2D_RECT_F> {
         unsafe {
             self.dc.BeginDraw();
-            let mode = match sharpness {
-                "native" => D2D1_TEXT_ANTIALIAS_MODE_DEFAULT,
-                _ => D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
-            };
-            self.dc.SetTextAntialiasMode(mode);
+            self.dc.SetTransform(&translation(0.0));
+            self.dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             let clear_col = D2D1_COLOR_F {
                 r: 0.0,
                 g: 0.0,
@@ -591,10 +1205,11 @@ impl NativeRenderer {
                     );
                     self.dc.Clear(Some(&clear_col));
                     self.dc.PopAxisAlignedClip();
-                    return;
+                    return Some(clip);
                 }
             }
             self.dc.Clear(Some(&clear_col));
+            None
         }
     }
 
@@ -602,6 +1217,7 @@ impl NativeRenderer {
     /// capsule + shadow (+ previous frame's bounds), cutting DWM composition bandwidth by ~90% when collapsed!
     pub fn end_frame_dirty(&mut self, vsync: bool, dip_x: f32, dip_y: f32, dip_w: f32, dip_h: f32) {
         let scale = (self.dpi / 96.0).max(1.0);
+        let dip_x = dip_x + self.island_dx;
         let pad_l = 14.0;
         let pad_t = 10.0;
         let pad_r = 14.0;
@@ -624,7 +1240,9 @@ impl NativeRenderer {
             )
         };
 
-        let sync = if vsync { 1 } else { 0 };
+        let sync = if vsync { self.present_interval } else { 0 };
+        self.frame_slot = false;
+        self.slot_wait_since = None;
         unsafe {
             if let Err(e) = self.dc.EndDraw(None, None) {
                 if is_lost_hr(e.code().0) {
@@ -632,52 +1250,66 @@ impl NativeRenderer {
                     return;
                 }
             }
+        }
+        self.queue_panel();
 
-            if self.full_present_countdown > 0 {
-                self.full_present_countdown -= 1;
-                self.prev2_dirty_rect = self.prev_dirty_rect;
-                self.prev_dirty_rect = Some(cur);
-                let hr = self.swap_chain.Present(sync, Default::default());
-                if is_lost_hr(hr.0) {
-                    self.device_lost = true;
-                }
-                return;
-            }
-
-            let mut dirty = match self.prev_dirty_rect {
-                Some(prev) => union_rect(cur, prev),
-                None => cur,
-            };
+        if self.full_present_countdown > 0 {
+            self.full_present_countdown -= 1;
             self.prev2_dirty_rect = self.prev_dirty_rect;
             self.prev_dirty_rect = Some(cur);
+            self.presenter.submit(PresentJob { dirty: None, sync });
+            return;
+        }
 
-            if dirty.right > dirty.left && dirty.bottom > dirty.top {
-                let params = DXGI_PRESENT_PARAMETERS {
-                    DirtyRectsCount: 1,
-                    pDirtyRects: &mut dirty,
-                    pScrollRect: std::ptr::null_mut(),
-                    pScrollOffset: std::ptr::null_mut(),
-                };
-                let hr1 = self
-                    .swap_chain
-                    .Present1(sync, Default::default(), &params);
-                if hr1.is_err() {
-                    if is_lost_hr(hr1.0) {
-                        self.device_lost = true;
-                        return;
-                    }
-                    let hr2 = self.swap_chain.Present(sync, Default::default());
-                    if is_lost_hr(hr2.0) {
-                        self.device_lost = true;
-                    }
-                }
-            } else {
-                let hr = self.swap_chain.Present(sync, Default::default());
-                if is_lost_hr(hr.0) {
-                    self.device_lost = true;
-                }
+        let dirty = match self.prev_dirty_rect {
+            Some(prev) => union_rect(cur, prev),
+            None => cur,
+        };
+        self.prev2_dirty_rect = self.prev_dirty_rect;
+        self.prev_dirty_rect = Some(cur);
+        let dirty = (dirty.right > dirty.left && dirty.bottom > dirty.top).then_some(dirty);
+        self.presenter.submit(PresentJob { dirty, sync });
+    }
+
+    /// The display has taken the last frame, so the next may be drawn now (drawing sooner only
+    /// queues it behind). After 100 ms without that (device trouble), draw anyway.
+    pub fn frame_slot(&mut self) -> bool {
+        if self.frame_slot {
+            return true;
+        }
+        let Some(h) = self.frame_wait else {
+            return true;
+        };
+        if unsafe { windows::Win32::System::Threading::WaitForSingleObject(h, 0) } == WAIT_OBJECT_0
+        {
+            self.frame_slot = true;
+        } else {
+            let since = *self.slot_wait_since.get_or_insert_with(std::time::Instant::now);
+            if since.elapsed() > std::time::Duration::from_millis(100) {
+                self.frame_slot = true;
             }
         }
+        self.frame_slot
+    }
+
+    /// The waitable object to sleep on until `frame_slot` (None once it is already there).
+    pub fn frame_wait_handle(&self) -> Option<HANDLE> {
+        self.frame_wait.filter(|_| !self.frame_slot)
+    }
+
+    /// A wait on `frame_wait_handle` returned it (and took its signal).
+    pub fn take_frame_signal(&mut self) {
+        self.frame_slot = true;
+    }
+
+    /// Frames stay on screen this many refreshes (a 60 fps target on a 165 Hz display: 2, so
+    /// every frame lasts the same time instead of 2 or 3 refreshes in turn).
+    pub fn set_present_interval(&mut self, n: u32, refresh_hz: u32) {
+        self.present_interval = n.clamp(1, 4);
+        // That long, and a margin.
+        self.panel_hold = std::time::Duration::from_micros(
+            1_300_000 * self.present_interval as u64 / refresh_hz.max(30) as u64,
+        );
     }
 
     pub fn set_brush(&self, color: Rgba) {
@@ -810,6 +1442,109 @@ impl NativeRenderer {
         }
     }
 
+    /// Fills a closed polygon (one anti-aliased path, so no seams between parts).
+    pub fn fill_polygon(&self, pts: &[(f32, f32)], color: Rgba) {
+        if pts.len() < 3 || color.a <= 0.001 {
+            return;
+        }
+        unsafe {
+            let Ok(geo) = self.d2d_factory.CreatePathGeometry() else {
+                return;
+            };
+            let Ok(sink) = geo.Open() else {
+                return;
+            };
+            sink.BeginFigure(D2D_POINT_2F { x: pts[0].0, y: pts[0].1 }, D2D1_FIGURE_BEGIN_FILLED);
+            for p in &pts[1..] {
+                sink.AddLine(D2D_POINT_2F { x: p.0, y: p.1 });
+            }
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            let _ = sink.Close();
+            self.set_brush(color);
+            self.dc.FillGeometry(&geo, &self.brush, None);
+        }
+    }
+
+    /// Fills a rounded rect (x, y, w, h, radius), less an `inner` one (leaving a ring) and less the
+    /// closed shape `hole` with a band of `hole_w` along its edge: what is behind shows there.
+    pub fn fill_rounded_rect_cut(
+        &self,
+        outer: (f32, f32, f32, f32, f32),
+        inner: Option<(f32, f32, f32, f32, f32)>,
+        hole: &[(f32, f32)],
+        hole_w: f32,
+        color: Rgba,
+    ) {
+        let rounded = |(x, y, w, h, rad): (f32, f32, f32, f32, f32)| unsafe {
+            let rad = rad.min(w * 0.5).min(h * 0.5).max(0.0);
+            self.d2d_factory
+                .CreateRoundedRectangleGeometry(&D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h },
+                    radiusX: rad,
+                    radiusY: rad,
+                })?
+                .cast::<ID2D1Geometry>()
+        };
+        let minus = |a: &ID2D1Geometry, b: &ID2D1Geometry| unsafe {
+            let out = self.d2d_factory.CreatePathGeometry()?;
+            let sink = out.Open()?;
+            a.CombineWithGeometry(b, D2D1_COMBINE_MODE_EXCLUDE, None, 0.05, &sink)?;
+            sink.Close()?;
+            out.cast::<ID2D1Geometry>()
+        };
+        let build = || -> windows::core::Result<ID2D1Geometry> {
+            let mut geo = rounded(outer)?;
+            if let Some(i) = inner {
+                geo = minus(&geo, &rounded(i)?)?;
+            }
+            if hole.len() > 2 {
+                unsafe {
+                    let shape = self.d2d_factory.CreatePathGeometry()?;
+                    let sink = shape.Open()?;
+                    sink.BeginFigure(D2D_POINT_2F { x: hole[0].0, y: hole[0].1 }, D2D1_FIGURE_BEGIN_FILLED);
+                    for p in &hole[1..] {
+                        sink.AddLine(D2D_POINT_2F { x: p.0, y: p.1 });
+                    }
+                    sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                    sink.Close()?;
+                    let band = self.d2d_factory.CreatePathGeometry()?;
+                    let sink = band.Open()?;
+                    shape.Widen(hole_w, self.round_stroke.as_ref(), None, 0.05, &sink)?;
+                    sink.Close()?;
+                    geo = minus(&minus(&geo, &band.cast()?)?, &shape.cast()?)?;
+                }
+            }
+            Ok(geo)
+        };
+        let key = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            let mut add = |v: f32| v.to_bits().hash(&mut h);
+            let none = (0.0, 0.0, 0.0, 0.0, 0.0);
+            for (x, y, w, h, rad) in [outer, inner.unwrap_or(none)] {
+                [x, y, w, h, rad].into_iter().for_each(&mut add);
+            }
+            hole.iter().for_each(|p| {
+                add(p.0);
+                add(p.1);
+            });
+            add(hole_w);
+            h.finish()
+        };
+        let mut cache = self.cut_cache.borrow_mut();
+        if !cache.contains_key(&key) {
+            let Ok(geo) = build() else { return };
+            if cache.len() >= 16 {
+                cache.clear();
+            }
+            cache.insert(key, geo);
+        }
+        if let Some(geo) = cache.get(&key) {
+            self.set_brush(color);
+            unsafe { self.dc.FillGeometry(geo, &self.brush, None) };
+        }
+    }
+
     pub fn fill_triangle(&self, p1: (f32, f32), p2: (f32, f32), p3: (f32, f32), color: Rgba) {
         unsafe {
             let Ok(geo) = self.d2d_factory.CreatePathGeometry() else {
@@ -845,6 +1580,39 @@ impl NativeRenderer {
     pub fn pop_rect_clip(&self) {
         unsafe {
             self.dc.PopAxisAlignedClip();
+        }
+    }
+
+    /// Composites everything drawn until `pop_layer` with a uniform `opacity` (Top Bar fade-in).
+    /// The offscreen layer is only as big as `bounds` `(x, y, w, h)`, which the drawing must stay
+    /// inside (unbounded, it covered the whole clip, often the whole bar canvas).
+    pub fn push_opacity_layer_in(&self, opacity: f32, (x, y, w, h): (f32, f32, f32, f32)) {
+        use windows::Win32::Graphics::Direct2D::{
+            ID2D1Layer, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_LAYER_OPTIONS1_NONE,
+            D2D1_LAYER_PARAMETERS1,
+        };
+        let params = D2D1_LAYER_PARAMETERS1 {
+            contentBounds: D2D_RECT_F {
+                left: x,
+                top: y,
+                right: x + w.max(0.0),
+                bottom: y + h.max(0.0),
+            },
+            geometricMask: std::mem::ManuallyDrop::new(None),
+            maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            maskTransform: translation(0.0),
+            opacity: opacity.clamp(0.0, 1.0),
+            opacityBrush: std::mem::ManuallyDrop::new(None),
+            layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+        };
+        unsafe {
+            self.dc.PushLayer(&params, None::<&ID2D1Layer>);
+        }
+    }
+
+    pub fn pop_layer(&self) {
+        unsafe {
+            self.dc.PopLayer();
         }
     }
 
@@ -895,16 +1663,14 @@ impl NativeRenderer {
         let has_live_blur = self.backdrop.is_some();
         let preset_id = match preset {
             "frosted" => 1u8,
-            "smoked" => 2u8,
+            "smoked" | "navy" | "pink" | "silver" | "custom" => 2u8,
             "crystal" => 3u8,
             _ => 0u8,
         };
         let alpha = glass_alpha.clamp(0.20, 0.92);
         let spec = specular.clamp(0.0, 1.0);
-        let tint_rgb = match art_tint {
-            Some(c) => 0x8000_0000 | c.rgb_key(),
-            None => 0,
-        };
+        let key_of = |c: Option<Rgba>| c.map_or(0, |c| 0x8000_0000 | c.rgb_key());
+        let (tint_rgb, tone_rgb) = (key_of(art_tint), key_of(self.tone));
         let key = CapsuleStopKey {
             preset_id,
             alpha_q: (alpha * 100.0).round() as u8,
@@ -912,12 +1678,15 @@ impl NativeRenderer {
             is_studio,
             has_live_blur,
             tint_rgb,
+            tone_rgb,
+            art_q: if art_tint.is_some() { (self.art_strength * 100.0).round() as u8 } else { 0 },
         };
         if self.capsule_brushes.as_ref().map(|c| c.key) == Some(key) {
             return;
         }
 
         let mix_rgb = |a: (f32, f32, f32), b: (f32, f32, f32), t: f32, out_a: f32| -> Rgba {
+            let t = t.min(1.0);
             Rgba::new(
                 (a.0 + (b.0 - a.0) * t).clamp(0.0, 1.0),
                 (a.1 + (b.1 - a.1) * t).clamp(0.0, 1.0),
@@ -928,28 +1697,35 @@ impl NativeRenderer {
 
         // Harmonized dominant album-art color palette (when playing with Ambient Glow ON),
         // or signature cool-blue Liquid Glass default when idle/Studio.
-        let wt_rgb = art_tint.map(|c| (c.r, c.g, c.b));
+        // Without artwork a coloured preset colours the rims and highlights with its brightest shade.
+        let wt_rgb = art_tint.map(|c| (c.r, c.g, c.b)).or_else(|| {
+            self.tone.map(|t| {
+                let m = t.r.max(t.g).max(t.b).max(0.001);
+                (t.r / m, t.g / m, t.b / m)
+            })
+        });
         let studio_floor = if is_studio { 0.05 } else { 0.0 };
         let is_liquid = preset_id == 0;
         let boost = if is_liquid { 1.35 } else { 1.0 };
 
+        let art_k = if art_tint.is_some() { self.art_strength } else { 1.0 };
         let (c_top, c_mid, c_bot) = match preset_id {
             1 => {
-                // Frosted
+                // Frosted: milky
                 let a_top = (alpha * 0.62 + 0.14 + studio_floor).min(0.88);
                 let a_mid = (alpha * 0.68 + 0.16 + studio_floor).min(0.90);
                 let a_bot = (alpha * 0.72 + 0.18 + studio_floor).min(0.92);
                 if let Some(w) = wt_rgb {
                     (
-                        mix_rgb((0.16, 0.20, 0.27), w, 0.48, a_top),
-                        mix_rgb((0.09, 0.12, 0.18), w, 0.40, a_mid),
-                        mix_rgb((0.06, 0.08, 0.12), w, 0.32, a_bot),
+                        mix_rgb((0.46, 0.50, 0.58), w, 0.40 * art_k, a_top),
+                        mix_rgb((0.34, 0.38, 0.46), w, 0.36 * art_k, a_mid),
+                        mix_rgb((0.26, 0.30, 0.38), w, 0.32 * art_k, a_bot),
                     )
                 } else {
                     (
-                        Rgba::u8(48, 60, 80, a_top),
-                        Rgba::u8(28, 36, 52, a_mid),
-                        Rgba::u8(20, 26, 38, a_bot),
+                        Rgba::u8(112, 124, 146, a_top),
+                        Rgba::u8(82, 92, 112, a_mid),
+                        Rgba::u8(62, 72, 92, a_bot),
                     )
                 }
             }
@@ -960,9 +1736,9 @@ impl NativeRenderer {
                 let a_bot = (alpha * 0.86 + 0.32).min(0.97);
                 if let Some(w) = wt_rgb {
                     (
-                        mix_rgb((0.06, 0.07, 0.10), w, 0.24, a_top),
-                        mix_rgb((0.035, 0.04, 0.065), w, 0.18, a_mid),
-                        mix_rgb((0.02, 0.025, 0.04), w, 0.14, a_bot),
+                        mix_rgb((0.06, 0.07, 0.10), w, 0.24 * art_k, a_top),
+                        mix_rgb((0.035, 0.04, 0.065), w, 0.18 * art_k, a_mid),
+                        mix_rgb((0.02, 0.025, 0.04), w, 0.14 * art_k, a_bot),
                     )
                 } else {
                     (
@@ -979,9 +1755,9 @@ impl NativeRenderer {
                 let a_bot = (alpha * 0.24 + studio_floor * 0.6).clamp(0.06, 0.36);
                 if let Some(w) = wt_rgb {
                     (
-                        mix_rgb((1.0, 1.0, 1.0), w, 0.56, a_top),
-                        mix_rgb((0.08, 0.12, 0.18), w, 0.46, a_mid),
-                        mix_rgb((0.92, 0.96, 1.0), w, 0.60, a_bot),
+                        mix_rgb((1.0, 1.0, 1.0), w, 0.56 * art_k, a_top),
+                        mix_rgb((0.08, 0.12, 0.18), w, 0.46 * art_k, a_mid),
+                        mix_rgb((0.92, 0.96, 1.0), w, 0.60 * art_k, a_bot),
                     )
                 } else {
                     (
@@ -1001,9 +1777,9 @@ impl NativeRenderer {
                 };
                 if let Some(w) = wt_rgb {
                     (
-                        mix_rgb((1.0, 1.0, 1.0), w, 0.54, (mid_a * 0.52).clamp(0.07, 0.36)),
-                        mix_rgb((0.05, 0.07, 0.11), w, 0.38, mid_a),
-                        mix_rgb((0.94, 0.97, 1.0), w, 0.60, (mid_a * 0.54).clamp(0.08, 0.38)),
+                        mix_rgb((1.0, 1.0, 1.0), w, 0.54 * art_k, (mid_a * 0.52).clamp(0.07, 0.36)),
+                        mix_rgb((0.05, 0.07, 0.11), w, 0.38 * art_k, mid_a),
+                        mix_rgb((0.94, 0.97, 1.0), w, 0.60 * art_k, (mid_a * 0.54).clamp(0.08, 0.38)),
                     )
                 } else {
                     (
@@ -1015,17 +1791,40 @@ impl NativeRenderer {
             }
         };
 
+        // Coloured preset: as see-through as Smoked, in its own colour
+        let (c_top, c_mid, c_bot) = match self.tone {
+            Some(t) => {
+                // The album art's tint blends in as much as it does in Smoked
+                let shade = |k: f32, mix: f32, a: f32| {
+                    let c = (t.r * k, t.g * k, t.b * k);
+                    let w = art_tint.map_or(c, |w| (w.r, w.g, w.b));
+                    mix_rgb(c, w, mix, a)
+                };
+                (
+                    shade(1.28, 0.24 * art_k, c_top.a),
+                    shade(1.0, 0.18 * art_k, c_mid.a),
+                    shade(0.74, 0.14 * art_k, c_bot.a),
+                )
+            }
+            None => (c_top, c_mid, c_bot),
+        };
+
         let base = self.make_linear_brush(&[
             D2D1_GRADIENT_STOP { position: 0.0, color: c_top.to_d2d() },
             D2D1_GRADIENT_STOP { position: if is_liquid { 0.42 } else { 0.55 }, color: c_mid.to_d2d() },
             D2D1_GRADIENT_STOP { position: 1.0, color: c_bot.to_d2d() },
         ]);
 
-        let scrim_top = if is_liquid || preset_id == 3 { 0.08 } else { 0.22 };
-        let scrim_bot = if is_liquid || preset_id == 3 { 0.22 } else { 0.44 };
+        let scrim_top = if preset_id == 2 { 0.22 } else { 0.08 };
+        let scrim_bot = if preset_id == 2 { 0.44 } else { 0.22 };
+        // Over the artwork: near black, or a deep shade of the preset's colour
+        let scrim_c = |r: u8, g: u8, b: u8, a: f32| match self.tone {
+            Some(t) => Rgba::new(t.r * 0.5, t.g * 0.5, t.b * 0.5, a),
+            None => Rgba::u8(r, g, b, a),
+        };
         let scrim = self.make_linear_brush(&[
-            D2D1_GRADIENT_STOP { position: 0.0, color: Rgba::u8(8, 12, 22, scrim_top).to_d2d() },
-            D2D1_GRADIENT_STOP { position: 1.0, color: Rgba::u8(6, 10, 18, scrim_bot).to_d2d() },
+            D2D1_GRADIENT_STOP { position: 0.0, color: scrim_c(8, 12, 22, scrim_top).to_d2d() },
+            D2D1_GRADIENT_STOP { position: 1.0, color: scrim_c(6, 10, 18, scrim_bot).to_d2d() },
         ]);
 
         let (sheen, caustic, cap_fresnel, inner_bevel, rim) = if spec > 0.02 {
@@ -1147,6 +1946,8 @@ impl NativeRenderer {
         let sh = shadow_intensity.clamp(0.0, 1.0);
         if sh > 0.005 {
             const LAYERS: usize = 6;
+            // The soft default, then clearly darker towards 100 %
+            let sh = sh * (1.0 + (sh - 0.45).max(0.0) * 3.0);
             for i in 0..LAYERS {
                 let t = (i as f32 + 0.5) / (LAYERS as f32);
                 let inv = 1.0 - t;
@@ -1166,6 +1967,7 @@ impl NativeRenderer {
             }
         }
 
+        let ambient_opacity = ambient_opacity * self.art_strength;
         let art_tint = if ambient_opacity > 0.01 {
             ambient_art.map(|a| a.tint)
         } else {
@@ -1206,10 +2008,13 @@ impl NativeRenderer {
             if let Some(art) = ambient_art {
                 if ambient_opacity > 0.01 {
                     if let Some(ref bg_brush) = art.backdrop_brush {
-                        let bg_op = if is_liquid || is_crystal {
-                            (ambient_opacity * 0.45).clamp(0.0, 0.34)
+                        // Crystal is the clear one: barely any artwork in it
+                        let bg_op = if is_crystal {
+                            (ambient_opacity * 0.15).clamp(0.0, 0.20)
+                        } else if is_liquid {
+                            (ambient_opacity * 0.45).clamp(0.0, 0.55)
                         } else {
-                            ambient_opacity.clamp(0.0, 0.65)
+                            ambient_opacity.clamp(0.0, 0.90)
                         };
                         // Aspect-preserving center-crop ("cover") so the blurred album art NEVER
                         // stretches when morphing between compact pill and expanded Now Playing!
@@ -1229,7 +2034,7 @@ impl NativeRenderer {
                         bg_brush.SetOpacity(bg_op);
                         self.dc.FillRoundedRectangle(&rr, bg_brush);
 
-                        if let Some(ref scrim) = cache.scrim {
+                        if let Some(scrim) = cache.scrim.as_ref().filter(|_| !is_crystal) {
                             scrim.SetStartPoint(D2D_POINT_2F { x, y });
                             scrim.SetEndPoint(D2D_POINT_2F { x, y: y + h });
                             self.dc.FillRoundedRectangle(&rr, scrim);
@@ -1325,6 +2130,12 @@ impl NativeRenderer {
     /// Draws decoded album art with automatic black-bar trim + crisp `object-fit: cover` center-crop
     /// via single-pass `ID2D1BitmapBrush` + `FillRoundedRectangle` (ZERO `PushLayer` / offscreen surface!).
     pub fn draw_art_cover(&self, art: &DecodedArt, x: f32, y: f32, w: f32, h: f32, r: f32) {
+        self.draw_art_cover_alpha(art, x, y, w, h, r, 1.0);
+    }
+
+    /// `draw_art_cover` at an opacity (the brush's: no offscreen layer).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_art_cover_alpha(&self, art: &DecodedArt, x: f32, y: f32, w: f32, h: f32, r: f32, opacity: f32) {
         let cr = art.content_rect;
         let cw = (cr.right - cr.left).max(1.0);
         let ch = (cr.bottom - cr.top).max(1.0);
@@ -1376,7 +2187,7 @@ impl NativeRenderer {
         };
         unsafe {
             art.art_brush.SetTransform(&mat);
-            art.art_brush.SetOpacity(1.0);
+            art.art_brush.SetOpacity(opacity.clamp(0.0, 1.0));
             self.dc.FillRoundedRectangle(&rr, &art.art_brush);
         }
     }
@@ -1393,6 +2204,16 @@ impl NativeRenderer {
     /// Decodes raw PNG/JPEG/WebP album artwork bytes straight into a downscaled (<=160px) GPU ID2D1BitmapBrush,
     /// auto-trims YouTube/Shorts black bars, and pre-builds a 7KB blurred backdrop brush!
     pub fn decode_art(&mut self, bytes: &[u8]) -> Option<DecodedArt> {
+        self.decode_image(bytes, true)
+    }
+
+    /// Decodes an icon whole. `decode_art` would take its see-through margin for black bars, cut it
+    /// off and blow the rest up, which blurs an icon made for exactly the pixels it is drawn on.
+    pub fn decode_icon(&mut self, bytes: &[u8]) -> Option<DecodedArt> {
+        self.decode_image(bytes, false)
+    }
+
+    fn decode_image(&mut self, bytes: &[u8], trim_bars: bool) -> Option<DecodedArt> {
         let wic = self.ensure_wic()?.clone();
         unsafe {
             let stream = wic.CreateStream().ok()?;
@@ -1457,6 +2278,7 @@ impl NativeRenderer {
             let mut tint = Rgba::u8(56, 189, 248, 1.0);
             let mut backdrop_brush: Option<ID2D1BitmapBrush> = None;
             let mut is_placeholder_icon = false;
+            let mut luma = 0.0f32;
 
             const BW: u32 = 48;
             const BH: u32 = 48;
@@ -1482,7 +2304,11 @@ impl NativeRenderer {
                 .is_ok();
             if copied_ok {
                 is_placeholder_icon = is_transparent_corner_square_icon(&pixels, w, h);
-                let (l, t, r, b) = detect_content_bounds(&pixels, w, h);
+                let (l, t, r, b) = if trim_bars {
+                    detect_content_bounds(&pixels, w, h)
+                } else {
+                    (0, 0, w, h)
+                };
                 content_rect = D2D_RECT_F {
                     left: l as f32,
                     top: t as f32,
@@ -1490,6 +2316,7 @@ impl NativeRenderer {
                     bottom: b as f32,
                 };
                 tint = sample_average_tint(&pixels, w, h, l, t, r, b);
+                luma = mean_luma(&pixels, w, l, t, r, b);
 
                 let blurred = build_blurred_backdrop(&pixels, w, h, l, t, r, b, BW, BH);
                 if let Ok(bg_bmp) = self.dc.CreateBitmap(
@@ -1540,6 +2367,7 @@ impl NativeRenderer {
                 backdrop_h: BH as f32,
                 content_rect,
                 tint,
+                luma,
                 is_placeholder_icon,
             })
         }
@@ -2055,52 +2883,145 @@ impl NativeRenderer {
         align: TextAlign,
         crisp_shadow: bool,
     ) {
+        self.draw_text_snapped(
+            text,
+            x.round(),
+            y.round(),
+            w,
+            h,
+            family,
+            size,
+            weight,
+            color,
+            align,
+            crisp_shadow,
+        );
+    }
+
+    /// Physical pixels per DIP.
+    pub fn px_scale(&self) -> f32 {
+        (self.dpi / 96.0).max(0.5)
+    }
+
+    /// Like `draw_text`, but snaps x and y to physical pixels (smooth sub-DIP marquee scrolling).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_text_px(
+        &mut self,
+        text: &str,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        family: &str,
+        size: f32,
+        weight: u16,
+        color: Rgba,
+        align: TextAlign,
+        crisp_shadow: bool,
+    ) {
+        let k = (self.dpi / 96.0).max(0.5);
+        self.draw_text_snapped(
+            text,
+            (x * k).round() / k,
+            (y * k).round() / k,
+            w,
+            h,
+            family,
+            size,
+            weight,
+            color,
+            align,
+            crisp_shadow,
+        );
+    }
+
+    /// Like `draw_text`, but snaps Y to the physical pixel grid (not whole DIPs), so stacked
+    /// lines look identical at fractional scaling (e.g. 175%: a 14-DIP step is 24.5 px).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_text_line(
+        &mut self,
+        text: &str,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        family: &str,
+        size: f32,
+        weight: u16,
+        color: Rgba,
+        align: TextAlign,
+        crisp_shadow: bool,
+    ) {
+        let k = (self.dpi / 96.0).max(0.5);
+        self.draw_text_snapped(
+            text,
+            x.round(),
+            (y * k).round() / k,
+            w,
+            h,
+            family,
+            size,
+            weight,
+            color,
+            align,
+            crisp_shadow,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_text_snapped(
+        &mut self,
+        text: &str,
+        sx: f32,
+        sy: f32,
+        w: f32,
+        h: f32,
+        family: &str,
+        size: f32,
+        weight: u16,
+        color: Rgba,
+        align: TextAlign,
+        crisp_shadow: bool,
+    ) {
         if text.is_empty() || w <= 1.0 || h <= 1.0 || color.a <= 0.001 {
             return;
         }
+        let color = self.ink(color);
+        let crisp_shadow = crisp_shadow && !color.is_dark();
         let Some(fmt) = self.get_text_format(family, size, weight, align, false) else {
             return;
         };
-        let sx = x.round();
-        let sy = y.round();
         with_utf16(text, |wide| unsafe {
+            let Ok(layout) = self.dwrite.CreateTextLayout(wide, &fmt, w, h) else {
+                return;
+            };
+            // Clip only text that spills out of its box: a clip per text costs the GPU far more
+            // than the text itself (a calendar's 42 day numbers took ~5 ms a frame).
+            let mut m = windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_METRICS::default();
+            let fits = layout.GetMetrics(&mut m).is_ok()
+                && m.left >= -0.5
+                && m.top >= -0.5
+                && m.left + m.widthIncludingTrailingWhitespace.max(m.width) <= w + 0.5
+                && m.top + m.height <= h + 0.5;
+            let opts = if fits {
+                D2D1_DRAW_TEXT_OPTIONS_NONE
+            } else {
+                D2D1_DRAW_TEXT_OPTIONS_CLIP
+            };
             if crisp_shadow {
-                if let Ok(layout) = self.dwrite.CreateTextLayout(wide, &fmt, w, h) {
-                    self.set_brush(Rgba::new(0.0, 0.0, 0.0, 0.54 * color.a));
-                    self.dc.DrawTextLayout(
-                        D2D_POINT_2F {
-                            x: sx,
-                            y: sy + 0.85,
-                        },
-                        &layout,
-                        &self.brush,
-                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                    );
-                    self.set_brush(color);
-                    self.dc.DrawTextLayout(
-                        D2D_POINT_2F { x: sx, y: sy },
-                        &layout,
-                        &self.brush,
-                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                    );
-                    return;
-                }
+                self.set_brush(Rgba::new(0.0, 0.0, 0.0, 0.54 * color.a));
+                self.dc.DrawTextLayout(
+                    D2D_POINT_2F {
+                        x: sx,
+                        y: sy + 0.85,
+                    },
+                    &layout,
+                    &self.brush,
+                    opts,
+                );
             }
             self.set_brush(color);
-            let rect = D2D_RECT_F {
-                left: sx,
-                top: sy,
-                right: sx + w,
-                bottom: sy + h,
-            };
-            self.dc.DrawText(
-                wide,
-                &fmt,
-                &rect,
-                &self.brush,
-                D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
-            );
+            self.dc.DrawTextLayout(D2D_POINT_2F { x: sx, y: sy }, &layout, &self.brush, opts);
         });
     }
 }
@@ -2302,6 +3223,33 @@ fn build_blurred_backdrop(
     buf
 }
 
+/// Mean luminance (0..1) of the BGRA pixels inside the content bounds `l..r`, `t..b`.
+fn mean_luma(pixels: &[u8], w: u32, l: u32, t: u32, r: u32, b: u32) -> f32 {
+    let mut sum = 0.0f32;
+    let mut count = 0u32;
+    let mut y = t;
+    while y < b {
+        let mut x = l;
+        while x < r {
+            let idx = ((y * w + x) * 4) as usize;
+            if idx + 3 < pixels.len() {
+                let pb = pixels[idx] as f32 / 255.0;
+                let pg = pixels[idx + 1] as f32 / 255.0;
+                let pr = pixels[idx + 2] as f32 / 255.0;
+                sum += 0.2126 * pr + 0.7152 * pg + 0.0722 * pb;
+                count += 1;
+            }
+            x += 2;
+        }
+        y += 2;
+    }
+    if count == 0 {
+        0.0
+    } else {
+        sum / count as f32
+    }
+}
+
 /// Extracts the dominant vibrant color from trimmed album art using 12 hue buckets
 /// weighted by saturation^2 and balanced luminance (so glass tints pop richly instead of muddy grey/brown!).
 fn sample_average_tint(
@@ -2440,9 +3388,4 @@ fn load_embedded_fonts(
         let col: Option<IDWriteFontCollection> = col1.cast().ok();
         (Some(loader), col)
     }
-}
-
-#[allow(dead_code)]
-pub fn rect_size(r: RECT) -> (u32, u32) {
-    ((r.right - r.left).max(1) as u32, (r.bottom - r.top).max(1) as u32)
 }

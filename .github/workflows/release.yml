@@ -4,13 +4,12 @@ on:
   push:
     tags:
       - "v*"
-  workflow_dispatch:
 
 permissions:
   contents: write
 
 jobs:
-  build-windows:
+  release-windows:
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -31,101 +30,12 @@ jobs:
             "-C", "link-arg=/PDBALTPATH:dynamic-rust.pdb"
           )
           $env:CARGO_ENCODED_RUSTFLAGS = ($flags -join $sep)
-          cargo build --release
-
-      - name: Rename portable binary
-        shell: pwsh
-        run: |
-          $tag = if ($env:GITHUB_REF_NAME -like "v*") { $env:GITHUB_REF_NAME } else { "latest" }
-          Copy-Item "target\release\dynamic-rust.exe" "DynamicRust-$tag-windows-x64.exe"
-
-      - name: Build Microsoft Store MSIX
-        shell: pwsh
-        run: |
-          $ver = if ($env:GITHUB_REF_NAME -match '^v(\d+)\.(\d+)\.(\d+)$') { "$($Matches[1]).$($Matches[2]).$($Matches[3]).0" } else { "1.0.0.0" }
-          ./packaging/build-msix.ps1 -Version $ver -SkipBuild
-          Copy-Item "dist/Rustamic_$($ver)_x64.msix" "Rustamic-$($ver)-x64.msix"
-
-      - name: Upload Windows release artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: release-windows
-          path: |
-            DynamicRust-*-windows-x64.exe
-            Rustamic-*-x64.msix
-
-  build-linux:
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Setup Rust stable
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
-
-      - name: Build native Linux x86_64 executable
-        run: cargo build --release
-
-      - name: Package portable Linux archive
-        shell: bash
-        run: |
-          TAG="${GITHUB_REF_NAME:-latest}"
-          mkdir -p dist-linux
-          cp target/release/dynamic-rust dist-linux/rustamic
-          chmod +x dist-linux/rustamic
-          tar -czf "Rustamic-${TAG}-linux-x86_64.tar.gz" -C dist-linux rustamic
-
-      - name: Upload Linux release artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: release-linux
-          path: Rustamic-*-linux-x86_64.tar.gz
-
-  build-macos:
-    runs-on: macos-15
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Setup Rust stable
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-darwin,x86_64-apple-darwin
-
-      - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
-
-      - name: Build Universal macOS .app & .dmg (ad-hoc signed)
-        shell: bash
-        run: |
-          TAG="${GITHUB_REF_NAME:-latest}"
-          chmod +x packaging/build-macos-dmg.sh
-          bash packaging/build-macos-dmg.sh "${TAG}"
-
-      - name: Upload macOS release artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: release-macos
-          path: Rustamic-*-macos-universal.dmg
-
-  publish-release:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build-windows, build-linux, build-macos]
-    runs-on: ubuntu-latest
-    steps:
-      - name: Download all release artifacts
-        uses: actions/download-artifact@v4
-        with:
-          pattern: release-*
-          path: release-assets
-          merge-multiple: true
+          cargo build --release --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item "target\release\dynamic-rust.exe" "GlassTopBar-$($env:GITHUB_REF_NAME)-windows-x64.exe"
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          name: ${{ github.ref_name }}
-          files: release-assets/*
-          generate_release_notes: true
+          name: GlassTopBar ${{ github.ref_name }}
+          files: GlassTopBar-*-windows-x64.exe

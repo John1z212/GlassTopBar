@@ -1,12 +1,12 @@
 name: Feature Request
-description: Suggest a new feature, optimization, or UX improvement for Rustamic
+description: Suggest a new feature, optimization, or UX improvement for GlassTopBar
 title: "[Feat]: "
 labels: ["enhancement"]
 body:
   - type: markdown
     attributes:
       value: |
-        Have an idea that fits **Rustamic's** ultra-lightweight, native Windows Dynamic Island philosophy? Share it below!
+        Have an idea that fits **GlassTopBar**? Share it below!
 
   - type: textarea
     id: problem

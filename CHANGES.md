@@ -1,0 +1,33 @@
+# What is different from the original
+
+GlassTopBar is a modified version of [Rustamic (Dynamic Rust)](https://github.com/AndrewQng/DynamicRust) by AndrewNg (AndrewQng), under GPL-3.0-only. It starts from v1.6.1 (commit `86d4586`, 8 December 2026) and was changed between 8 and 16 December 2026. Later versions of the original are not included.
+
+The original commits are still in the history of this repository, so `git diff 86d4586` shows every line that changed.
+
+## 1.0.0, 16 December 2026
+
+New:
+
+- The island can stretch into a bar across the top of the screen, and other windows stay below it.
+- Widgets on the bar: the window in front, RAM / CPU / GPU with a System Monitor, tray apps, Bluetooth, Wi-Fi, battery, date, clock with seconds, keyboard language and Recycle Bin. They can be reordered.
+- A calendar with reminders typed in English or Vietnamese.
+- Shut down and restart buttons that ask for a second click.
+- Clicking a notification opens it the way Windows does. Zalo messages show on the island, and Windows' own banners are off while the island shows them.
+- Navy, pink, silver and custom glass colours, and a setting for how much the album cover tints the glass.
+- Looks can be saved and shared as a code.
+- Covers are looked up online when Spotify doesn't send one.
+- Media apps can be hidden from the island.
+
+Changed:
+
+- The settings panel was rebuilt.
+- Drawing, frame pacing and memory use were reworked for the bar.
+- Lyrics matching was adjusted.
+- Settings live in a `data` folder next to the app.
+- Start with Windows uses a Task Scheduler task.
+- The RAM, CPU and GPU widget is on by default like the others.
+- The app has its own name and icon, and uses that name when it asks the lyrics services for a song.
+
+Removed:
+
+- The Microsoft Store, macOS and Linux packaging of the original.

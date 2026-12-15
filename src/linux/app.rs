@@ -490,11 +490,8 @@ impl CoreRuntime {
                     let _ = config::save_config(&self.ui.config);
                     self.ui.dirty = true;
                 }
-                UiEffect::ActivateNotification {
-                    target_hwnd,
-                    app_match_hint,
-                } => {
-                    notifications::activate_notification_target(target_hwnd, &app_match_hint);
+                UiEffect::ActivateNotification(n) => {
+                    notifications::activate_notification_target(n.target_hwnd, &n.app_match_hint);
                 }
                 UiEffect::ActivateMediaSource => {
                     notifications::activate_media_target(
@@ -513,6 +510,23 @@ impl CoreRuntime {
                 UiEffect::StartFileDragOut(path) => {
                     let _ = system::start_file_drag_out(&path);
                 }
+                UiEffect::SetAudioInputDevice(_) => {}
+                UiEffect::RefreshMic
+                | UiEffect::SetMicVolume(_)
+                | UiEffect::ToggleMicMute
+                | UiEffect::LockWorkstation
+                | UiEffect::Power(_)
+                | UiEffect::OpenRecycleBin
+                | UiEffect::SetKbdLayout(_)
+                | UiEffect::WifiRescan
+                | UiEffect::OpenSettings(_)
+                | UiEffect::EndApp(_)
+                | UiEffect::WidgetWant(_)
+                | UiEffect::WifiCmd(_)
+                | UiEffect::SetBluetooth(_)
+                | UiEffect::CopyLook(_)
+                | UiEffect::PasteLook
+                | UiEffect::TrayClick(..) => {}
                 UiEffect::TrimRam => {
                     renderer.trim_gpu_memory();
                     perf::trim_process_working_set();
@@ -1230,7 +1244,7 @@ mod wayland_backend {
         ls: &zwlr_layer_surface_v1::ZwlrLayerSurfaceV1,
         cfg: &config::AppConfig,
     ) {
-        let top_m = if cfg.island_shape == "notch" { 0 } else { 4 };
+        let top_m = 4;
         let (anchor, top, right, bottom, left) = match cfg.dock_position.as_str() {
             "top-left" => (Anchor::Top | Anchor::Left, top_m, 0, 0, 8),
             "top-right" => (Anchor::Top | Anchor::Right, top_m, 8, 0, 0),
@@ -1241,7 +1255,7 @@ mod wayland_backend {
         ls.set_margin(top, right, bottom, left);
     }
 
-    fn add_rounded_blur_rects(region: &wl_region::WlRegion, cap: RectF, rad: f32, notch: bool) {
+    fn add_rounded_blur_rects(region: &wl_region::WlRegion, cap: RectF, rad: f32) {
         let r = rad.min(cap.w * 0.5).min(cap.h * 0.5).max(0.0);
         if r < 4.0 {
             region.add(
@@ -1261,13 +1275,11 @@ mod wayland_backend {
             let dx = (r - (r * r - dy * dy).max(0.0).sqrt()).ceil();
             let bw = (cap.w - 2.0 * dx).floor().max(1.0) as i32;
             let bh = (y_next - y_top).ceil().max(1.0) as i32;
-            if !notch {
-                region.add((cap.x + dx).round().max(0.0) as i32, y_top.floor().max(0.0) as i32, bw, bh);
-            }
+            region.add((cap.x + dx).round().max(0.0) as i32, y_top.floor().max(0.0) as i32, bw, bh);
             let y_bot = cap.y + cap.h - ((i + 1) as f32 * step).min(r);
             region.add((cap.x + dx).round().max(0.0) as i32, y_bot.floor().max(0.0) as i32, bw, bh);
         }
-        let mid_top = if notch { cap.y } else { cap.y + r };
+        let mid_top = cap.y + r;
         let mid_h = (cap.y + cap.h - r - mid_top).ceil();
         if mid_h >= 1.0 {
             region.add(
@@ -1290,7 +1302,6 @@ mod wayland_backend {
         rad: f32,
         visible: bool,
         input_enabled: bool,
-        notch: bool,
     ) {
         let input_region = compositor.create_region(qh, ());
         if visible && input_enabled && hit_cap.w > 2.0 && hit_cap.h > 2.0 {
@@ -1307,7 +1318,7 @@ mod wayland_backend {
         if let Some(blur) = kde_blur {
             let blur_region = compositor.create_region(qh, ());
             if visible && cap.w > 2.0 && cap.h > 2.0 {
-                add_rounded_blur_rects(&blur_region, cap, rad, notch);
+                add_rounded_blur_rects(&blur_region, cap, rad);
             }
             blur.set_region(Some(&blur_region));
             blur.commit();
@@ -1454,7 +1465,6 @@ mod wayland_backend {
         };
         let mut was_visible = true;
         let mut was_input_enabled = true;
-        let mut was_notch = core.ui.is_notch_mode();
         let mut last_buffer_scale = 1i32;
         let mut btn_drag_armed = false;
 
@@ -1582,10 +1592,8 @@ mod wayland_backend {
 
             let cap = core.ui.capsule_rect;
             let input_enabled = !core.ui.ctrl_passthrough;
-            let cur_notch = core.ui.is_notch_mode();
             let cap_changed = was_visible != core.visible
                 || was_input_enabled != input_enabled
-                || was_notch != cur_notch
                 || (cap.x - last_cap.x).abs() > 0.5
                 || (cap.y - last_cap.y).abs() > 0.5
                 || (cap.w - last_cap.w).abs() > 0.5
@@ -1657,12 +1665,10 @@ mod wayland_backend {
                                 core.ui.cur_r,
                                 core.visible,
                                 input_enabled,
-                                cur_notch,
                             );
                             last_cap = cap;
                             was_visible = core.visible;
                             was_input_enabled = input_enabled;
-                            was_notch = cur_notch;
                         }
                         if core.ui.is_animating() && !wl.frame_pending {
                             let _ = surface.frame(&qh, ());

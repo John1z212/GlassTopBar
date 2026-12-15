@@ -13,6 +13,10 @@ pub struct SystemStats {
     pub has_battery: bool,
     pub battery_percent: u8,
     pub is_charging: bool,
+    /// Plugged in but not taking charge: full, or held at a charge limit (e.g. 80% smart charging).
+    pub battery_held: bool,
+    /// Windows' Energy saver (battery saver) is on.
+    pub energy_saver: bool,
     pub cpu_percent: u8,
     pub ram_percent: u8,
     pub ram_used_gb: f32,
@@ -27,6 +31,8 @@ impl Default for SystemStats {
             has_battery: false,
             battery_percent: 100,
             is_charging: true,
+            battery_held: true,
+            energy_saver: false,
             cpu_percent: 0,
             ram_percent: 0,
             ram_used_gb: 0.0,
@@ -162,9 +168,11 @@ fn read_memory() -> (u8, f32, f32) {
     (pct, used_gb, total_gb)
 }
 
-pub fn read_power() -> (bool, u8, bool) {
+/// Returns (has_battery, percent, plugged_in, held): `held` = plugged in but not charging (full or
+/// paused at a charge threshold).
+pub fn read_power() -> (bool, u8, bool, bool) {
     let Ok(entries) = fs::read_dir("/sys/class/power_supply") else {
-        return (false, 100, true);
+        return (false, 100, true, true);
     };
     for entry in entries.flatten() {
         let path = entry.path();
@@ -179,10 +187,11 @@ pub fn read_power() -> (bool, u8, bool) {
             .min(100);
         let status = fs::read_to_string(path.join("status")).unwrap_or_default();
         let st = status.trim();
-        let charging = st.eq_ignore_ascii_case("Charging") || st.eq_ignore_ascii_case("Full");
-        return (true, cap, charging);
+        let held = st.eq_ignore_ascii_case("Full") || st.eq_ignore_ascii_case("Not charging");
+        let charging = st.eq_ignore_ascii_case("Charging") || held;
+        return (true, cap, charging, held);
     }
-    (false, 100, true)
+    (false, 100, true, true)
 }
 
 struct MicStatusCache {
@@ -466,10 +475,10 @@ pub fn start_system_monitor(
                 }
 
                 if want_sys || want_bat || want_priv {
-                    let (has_battery, battery_percent, is_charging) = if want_bat {
+                    let (has_battery, battery_percent, is_charging, battery_held) = if want_bat {
                         read_power()
                     } else {
-                        (false, 100, true)
+                        (false, 100, true, true)
                     };
                     let (cpu_percent, ram_percent, ram_used_gb, ram_total_gb) = if want_sys {
                         let c = cpu.sample();
@@ -488,6 +497,8 @@ pub fn start_system_monitor(
                         has_battery,
                         battery_percent,
                         is_charging,
+                        battery_held,
+                        energy_saver: false,
                         cpu_percent,
                         ram_percent,
                         ram_used_gb,

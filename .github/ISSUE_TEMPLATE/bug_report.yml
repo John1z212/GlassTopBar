@@ -1,19 +1,19 @@
 name: Bug Report
-description: Report a crash, visual glitch, lyric sync issue, or unexpected behavior in Rustamic
+description: Report a crash, visual glitch, lyric sync issue, or unexpected behavior in GlassTopBar
 title: "[Bug]: "
 labels: ["bug", "triage"]
 body:
   - type: markdown
     attributes:
       value: |
-        Thanks for helping improve **Rustamic (DynamicRust)**! Please fill in the details below so we can reproduce and fix the issue quickly.
+        Thanks for helping improve **GlassTopBar**! Please fill in the details below so we can reproduce and fix the issue quickly.
 
   - type: input
     id: version
     attributes:
-      label: Rustamic Version
-      description: Which release version are you running? (See Settings Studio or GitHub Releases)
-      placeholder: "e.g., v1.1.0"
+      label: GlassTopBar Version
+      description: Which release version are you running? (See GitHub Releases)
+      placeholder: "e.g., v1.0.0"
     validations:
       required: true
 

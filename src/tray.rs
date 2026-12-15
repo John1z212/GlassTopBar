@@ -151,7 +151,7 @@ impl TrayIcon {
             hIcon: self.hicon,
             ..Default::default()
         };
-        let tip = "Rustamic";
+        let tip = "GlassTopBar";
         for (i, ch) in tip.encode_utf16().take(127).enumerate() {
             nid.szTip[i] = ch;
         }

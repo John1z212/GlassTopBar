@@ -1,10 +1,9 @@
 [package]
 name = "dynamic-rust"
-version = "1.6.1"
-description = "Rustamic (Dynamic Rust) — Native Pure-Rust Liquid Glass Dynamic Island for Windows 10/11, macOS & Linux"
+version = "1.0.0"
+description = "A liquid glass top bar with a music island for Windows, based on Rustamic (Dynamic Rust)"
 authors = ["AndrewNg (AndrewQng) <https://github.com/AndrewQng>"]
 license = "GPL-3.0-only"
-repository = "https://github.com/AndrewQng/DynamicRust"
 edition = "2021"
 
 [dependencies]
@@ -15,7 +14,12 @@ serde_json = "1"
 windows-core = "0.58"
 windows = { version = "0.58", features = [
     "implement",
+    "Wdk_System_SystemInformation",
     "ApplicationModel",
+    "Data_Xml_Dom",
+    "Devices_Bluetooth",
+    "Devices_Enumeration",
+    "Devices_Radios",
     "Foundation",
     "Foundation_Collections",
     "Foundation_Numerics",
@@ -28,8 +32,11 @@ windows = { version = "0.58", features = [
     "UI_Composition_Effects",
     "UI_Notifications",
     "UI_Notifications_Management",
+    "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Devices_FunctionDiscovery",
+    "Win32_Devices_Properties",
     "Win32_Foundation",
+    "Win32_Globalization",
     "Win32_Graphics_Direct2D",
     "Win32_Graphics_Direct2D_Common",
     "Win32_Graphics_Direct3D",
@@ -43,23 +50,30 @@ windows = { version = "0.58", features = [
     "Win32_Graphics_Imaging",
     "Win32_Media_Audio",
     "Win32_Media_Audio_Endpoints",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_NetworkManagement_WiFi",
     "Win32_Networking_WinHttp",
     "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
+    "Win32_System_DataExchange",
     "Win32_System_IO",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_Ole",
     "Win32_System_SystemServices",
     "Win32_UI_Shell_Common",
+    "Win32_System_Performance",
     "Win32_System_Power",
     "Win32_System_ProcessStatus",
     "Win32_System_Registry",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Services",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_System_Variant",
+    "Win32_System_WindowsProgramming",
     "Win32_System_WinRT",
     "Win32_System_WinRT_Composition",
     "Win32_System_WinRT_Graphics_Direct2D",
@@ -67,9 +81,11 @@ windows = { version = "0.58", features = [
     "Win32_UI_Controls",
     "Win32_UI_HiDpi",
     "Win32_UI_Input",
+    "Win32_UI_Notifications",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_Shell_PropertiesSystem",
+    "Win32_UI_TextServices",
     "Win32_UI_WindowsAndMessaging",
 ] }
 

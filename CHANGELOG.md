@@ -1,4 +1,6 @@
-# Changelog
+# Changelog of the original project
+
+> This is the changelog of Rustamic (Dynamic Rust) up to v1.6.1, the version GlassTopBar starts from. What GlassTopBar changed is in [CHANGES.md](CHANGES.md).
 
 All notable changes to **Rustamic (Dynamic Rust)** are documented in this file.
 

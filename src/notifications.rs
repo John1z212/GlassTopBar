@@ -38,7 +38,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SW_RESTORE,
 };
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NotifBanner {
     pub id: u64,
     pub app_name: String,
@@ -50,6 +50,12 @@ pub struct NotifBanner {
     pub app_match_hint: String,
     /// If > 0, indicates a browser-tab unread count fallback (e.g. "(3) Instagram").
     pub unread_count: u32,
+    /// PNG/ICO bytes of the sending app's logo (toast notifications), when available.
+    pub icon_png: Option<Arc<Vec<u8>>>,
+    /// The Windows toast it shows (0: not a toast).
+    pub toast_id: u32,
+    /// The app's own popup it stands for (Zalo), which a click is passed on to.
+    pub popup_hwnd: isize,
 }
 
 pub struct NotificationController {
@@ -62,6 +68,510 @@ pub struct NotificationController {
 pub enum NotifWake {
     ToastChanged,
     ConfigChanged,
+}
+
+/// DPI of the monitor the Island / Top Bar is on (kept current by the UI thread), so toast logos
+/// are fetched at the size they are drawn at on that monitor.
+static ICON_DPI: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+pub fn set_icon_dpi(dpi: u32) {
+    ICON_DPI.store(dpi, Ordering::Relaxed);
+}
+
+/// Logo of the app that sent a toast (the icon the Start menu shows for it), as PNG bytes.
+/// The shell lookup runs on its own STA thread with a deadline, so an app whose icon never
+/// resolves can't stall the notification thread; results (misses too) are cached per app.
+fn read_app_logo(
+    n: &windows::UI::Notifications::UserNotification,
+) -> Option<Arc<Vec<u8>>> {
+    type LogoCache = Mutex<HashMap<(String, i32), Option<Arc<Vec<u8>>>>>;
+    static CACHE: std::sync::OnceLock<LogoCache> = std::sync::OnceLock::new();
+    let info = n.AppInfo().ok()?;
+    let aumid = info.AppUserModelId().ok()?.to_string();
+    if aumid.trim().is_empty() {
+        return None;
+    }
+    let display_name = info
+        .DisplayInfo()
+        .and_then(|d| d.DisplayName())
+        .map(|s| s.to_string())
+        .unwrap_or_default();
+    // The card's 40 DIP icon in physical pixels on the Island's monitor (+25% for the transparent
+    // margin the card crops away), so it draws about 1:1 instead of being stretched (blurry).
+    let dpi = match ICON_DPI.load(Ordering::Relaxed) {
+        0 => unsafe { windows::Win32::UI::HiDpi::GetDpiForSystem() },
+        d => d,
+    }
+    .max(96);
+    let px = ((50 * dpi).div_ceil(96) as i32).clamp(32, 256);
+    let key = (aumid.clone(), px);
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(hit) = cache.lock().ok().and_then(|c| c.get(&key).cloned()) {
+        return hit;
+    }
+    let (tx, rx) = mpsc::channel();
+    let id = aumid.clone();
+    let spawned = std::thread::Builder::new()
+        .name("notif-logo".to_string())
+        .stack_size(256 * 1024)
+        .spawn(move || {
+            unsafe {
+                let _ = CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
+            }
+            let logo = shell_app_icon_png(&id, px)
+                .or_else(|| registered_icon_png(&id, px))
+                .or_else(|| start_app_icon_by_name(&display_name, px));
+            let _ = tx.send(logo);
+        });
+    let logo = if spawned.is_ok() {
+        rx.recv_timeout(Duration::from_millis(1500)).ok().flatten()
+    } else {
+        None
+    };
+    if let Ok(mut c) = cache.lock() {
+        c.insert(key, logo.clone());
+    }
+    logo
+}
+
+/// Looks up the icon of an app playing media (`app_id` as its media session gives it) on a
+/// short-lived thread and hands it to `done`: an AUMID, or the file name of a running `.exe`.
+pub fn fetch_media_app_icon<F>(app_id: String, app_name: String, px: i32, done: F)
+where
+    F: FnOnce(Option<Arc<Vec<u8>>>) + Send + 'static,
+{
+    let _ = std::thread::Builder::new()
+        .name("media-icon".to_string())
+        .stack_size(256 * 1024)
+        .spawn(move || {
+            unsafe {
+                let _ = CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
+            }
+            let id = app_id.trim();
+            let icon = shell_app_icon_png(id, px)
+                .or_else(|| registered_icon_png(id, px))
+                .or_else(|| {
+                    let exe = format!("\\{}", id.rsplit('\\').next()?.to_ascii_lowercase());
+                    if !exe.ends_with(".exe") {
+                        return None;
+                    }
+                    let paths = crate::system::collect_running_exe_paths();
+                    file_icon_png(paths.iter().find(|p| p.ends_with(&exe))?, px)
+                })
+                .or_else(|| start_app_icon_by_name(&app_name, px));
+            unsafe { CoUninitialize() };
+            done(icon);
+        });
+}
+
+/// The icon the Start menu shows for an AppUserModelID, encoded as PNG.
+pub fn shell_app_icon_png(aumid: &str, px: i32) -> Option<Arc<Vec<u8>>> {
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::Shell::{
+        FOLDERID_AppsFolder, IShellItemImageFactory, SHCreateItemInKnownFolder, KF_FLAG_DEFAULT,
+    };
+    if aumid.trim().is_empty() {
+        return None;
+    }
+    let wide: Vec<u16> = aumid.encode_utf16().chain(std::iter::once(0)).collect();
+    let factory: IShellItemImageFactory = unsafe {
+        SHCreateItemInKnownFolder(&FOLDERID_AppsFolder, KF_FLAG_DEFAULT, PCWSTR(wide.as_ptr())).ok()?
+    };
+    shell_image_png(&factory, px)
+}
+
+/// The icon an unpackaged app registered with its AUMID for toasts (`IconUri` under
+/// `HKCU\Software\Classes\AppUserModelId\<aumid>`).
+fn registered_icon_png(aumid: &str, px: i32) -> Option<Arc<Vec<u8>>> {
+    use windows::core::HSTRING;
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ};
+    let key = HSTRING::from(format!("Software\\Classes\\AppUserModelId\\{aumid}"));
+    let mut buf = [0u16; 1024];
+    let mut len = (buf.len() * 2) as u32;
+    let ok = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            &key,
+            &HSTRING::from("IconUri"),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr().cast()),
+            Some(&mut len),
+        )
+    };
+    if ok.is_err() {
+        return None;
+    }
+    let n = (len as usize / 2).saturating_sub(1).min(buf.len());
+    let path = String::from_utf16_lossy(&buf[..n]);
+    let path = path.trim_end_matches('\0').trim();
+    if path.is_empty() {
+        return None;
+    }
+    if path.to_ascii_lowercase().ends_with(".png") {
+        if let Ok(bytes) = std::fs::read(path) {
+            return Some(Arc::new(bytes));
+        }
+    }
+    file_icon_png(path, px)
+}
+
+/// Start menu app whose name equals the toast's app name (an app may send toasts under an AUMID
+/// that is not the one of its Start menu shortcut).
+fn start_app_icon_by_name(name: &str, px: i32) -> Option<Arc<Vec<u8>>> {
+    use windows::core::Interface;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{
+        BHID_EnumItems, FOLDERID_AppsFolder, IEnumShellItems, IShellItem, IShellItemImageFactory,
+        SHGetKnownFolderItem, KF_FLAG_DEFAULT, SIGDN_NORMALDISPLAY,
+    };
+    let name = name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    unsafe {
+        let folder: IShellItem =
+            SHGetKnownFolderItem(&FOLDERID_AppsFolder, KF_FLAG_DEFAULT, HANDLE::default()).ok()?;
+        let items: IEnumShellItems = folder.BindToHandler(None, &BHID_EnumItems).ok()?;
+        loop {
+            let mut one = [None];
+            let mut fetched = 0u32;
+            if items.Next(&mut one, Some(&mut fetched)).is_err() || fetched == 0 {
+                return None;
+            }
+            let item = one[0].take()?;
+            let Ok(dn) = item.GetDisplayName(SIGDN_NORMALDISPLAY) else {
+                continue;
+            };
+            let same = dn.to_string().is_ok_and(|d| d.trim().eq_ignore_ascii_case(name));
+            CoTaskMemFree(Some(dn.0 as *const _));
+            if same {
+                let factory: IShellItemImageFactory = item.cast().ok()?;
+                return shell_image_png(&factory, px);
+            }
+        }
+    }
+}
+
+/// The icon Explorer shows for a file (an app's .exe), encoded as PNG.
+pub fn file_icon_png(path: &str, px: i32) -> Option<Arc<Vec<u8>>> {
+    use windows::core::HSTRING;
+    use windows::Win32::UI::Shell::{IShellItemImageFactory, SHCreateItemFromParsingName};
+    if path.trim().is_empty() {
+        return None;
+    }
+    let factory: IShellItemImageFactory =
+        unsafe { SHCreateItemFromParsingName(&HSTRING::from(path), None).ok()? };
+    shell_image_png(&factory, px)
+}
+
+fn shell_image_png(
+    factory: &windows::Win32::UI::Shell::IShellItemImageFactory,
+    px: i32,
+) -> Option<Arc<Vec<u8>>> {
+    use windows::Win32::Foundation::SIZE;
+    use windows::Win32::Graphics::Gdi::DeleteObject;
+    use windows::Win32::Graphics::Imaging::{
+        CLSID_WICImagingFactory, IWICImagingFactory, WICBitmapUsePremultipliedAlpha,
+    };
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+    use windows::Win32::UI::Shell::SIIGBF_ICONONLY;
+    unsafe {
+        let hbmp = factory
+            .GetImage(SIZE { cx: px, cy: px }, SIIGBF_ICONONLY)
+            .ok()?;
+        let wic: Option<IWICImagingFactory> =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok();
+        let bmp = wic
+            .as_ref()
+            .and_then(|w| w.CreateBitmapFromHBITMAP(hbmp, None, WICBitmapUsePremultipliedAlpha).ok());
+        let _ = DeleteObject(hbmp);
+        let (wic, bmp) = (wic?, bmp?);
+        wic_png(&wic, &bmp)
+    }
+}
+
+/// An icon handle (e.g. a tray icon another app owns) encoded as PNG, resampled to `px` (its
+/// longer side) with a high-quality filter on premultiplied pixels (no jagged or dark edges),
+/// so it can be drawn 1:1 on the pixel grid. Needs COM on this thread.
+pub fn hicon_png(
+    hicon: windows::Win32::UI::WindowsAndMessaging::HICON,
+    px: u32,
+) -> Option<Arc<Vec<u8>>> {
+    use windows::core::Interface;
+    use windows::Win32::Graphics::Imaging::{
+        CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICBitmapSource,
+        IWICImagingFactory, WICBitmapCacheOnLoad, WICBitmapDitherTypeNone,
+        WICBitmapInterpolationModeFant, WICBitmapInterpolationModeHighQualityCubic,
+        WICBitmapInterpolationModeNearestNeighbor, WICBitmapPaletteTypeCustom,
+    };
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+    if hicon.is_invalid() {
+        return None;
+    }
+    unsafe {
+        let wic: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let bmp = wic.CreateBitmapFromHICON(hicon).ok()?;
+        let (mut w, mut h) = (0u32, 0u32);
+        bmp.GetSize(&mut w, &mut h).ok()?;
+        let px = px.max(8);
+        if w == 0 || h == 0 || w.max(h) == px {
+            return wic_png(&wic, &bmp);
+        }
+        // Shrinking: Fant averages every source pixel. Enlarging (an app that only gives a
+        // 16 px icon on a high-DPI screen): by a whole factor each pixel becomes a crisp block,
+        // which keeps the icon as sharp as it was drawn; otherwise see below.
+        let src = w.max(h);
+        let mode = if src > px {
+            WICBitmapInterpolationModeFant
+        } else if px.is_multiple_of(src) {
+            WICBitmapInterpolationModeNearestNeighbor
+        } else {
+            WICBitmapInterpolationModeHighQualityCubic
+        };
+        let conv = wic.CreateFormatConverter().ok()?;
+        conv.Initialize(
+            &bmp,
+            &GUID_WICPixelFormat32bppPBGRA,
+            WICBitmapDitherTypeNone,
+            None,
+            0.0,
+            WICBitmapPaletteTypeCustom,
+        )
+        .ok()?;
+        let (tw, th) = if w >= h {
+            (px, (h * px / w).max(1))
+        } else {
+            ((w * px / h).max(1), px)
+        };
+        let mut from: IWICBitmapSource = conv.cast().ok()?;
+        if mode == WICBitmapInterpolationModeHighQualityCubic {
+            // Enlarging by an odd factor (16 px to 28 at 175%): blow each pixel up into a
+            // whole-pixel block first, then shrink a little. Edges stay crisp, where a smooth
+            // filter would smear every one of them across two or three pixels.
+            let k = px.div_ceil(src);
+            let pre = wic.CreateBitmapScaler().ok()?;
+            pre.Initialize(&from, w * k, h * k, WICBitmapInterpolationModeNearestNeighbor)
+                .ok()?;
+            from = pre.cast().ok()?;
+        }
+        let mode = if mode == WICBitmapInterpolationModeHighQualityCubic {
+            WICBitmapInterpolationModeFant
+        } else {
+            mode
+        };
+        let scaler = wic.CreateBitmapScaler().ok()?;
+        scaler.Initialize(&from, tw, th, mode).ok()?;
+        let src: IWICBitmapSource = scaler.cast().ok()?;
+        let scaled = wic.CreateBitmapFromSource(&src, WICBitmapCacheOnLoad).ok()?;
+        wic_png(&wic, &scaled)
+    }
+}
+
+/// A tray icon as PNG at `px`, made the way YASB does: Lanczos when shrinking (an icon of 32 px
+/// shown at 28 stays crisp, where an averaging filter smears every edge), then a light sharpen.
+/// Other sizes go through `hicon_png`.
+pub fn hicon_png_crisp(
+    hicon: windows::Win32::UI::WindowsAndMessaging::HICON,
+    px: u32,
+) -> Option<Arc<Vec<u8>>> {
+    use windows::Win32::Graphics::Imaging::{
+        CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
+        WICBitmapDitherTypeNone, WICBitmapPaletteTypeCustom,
+    };
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+    if hicon.is_invalid() {
+        return None;
+    }
+    let px = px.max(8);
+    unsafe {
+        let wic: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let bmp = wic.CreateBitmapFromHICON(hicon).ok()?;
+        let (mut w, mut h) = (0u32, 0u32);
+        bmp.GetSize(&mut w, &mut h).ok()?;
+        if w == 0 || h == 0 || w.max(h) <= px || w.max(h) > 1024 {
+            return hicon_png(hicon, px);
+        }
+        let conv = wic.CreateFormatConverter().ok()?;
+        conv.Initialize(
+            &bmp,
+            &GUID_WICPixelFormat32bppPBGRA,
+            WICBitmapDitherTypeNone,
+            None,
+            0.0,
+            WICBitmapPaletteTypeCustom,
+        )
+        .ok()?;
+        let mut src = vec![0u8; (w * h * 4) as usize];
+        conv.CopyPixels(std::ptr::null(), w * 4, &mut src).ok()?;
+        let (tw, th) = if w >= h {
+            (px, (h * px / w).max(1))
+        } else {
+            ((w * px / h).max(1), px)
+        };
+        let f: Vec<f32> = src.iter().map(|&v| v as f32).collect();
+        let f = lanczos_rows(&f, w as usize, h as usize, tw as usize);
+        let f = lanczos_cols(&f, tw as usize, h as usize, th as usize);
+        let out = sharpen_premul(&f, tw as usize, th as usize, TRAY_SHARPEN);
+        let mem = wic
+            .CreateBitmapFromMemory(tw, th, &GUID_WICPixelFormat32bppPBGRA, tw * 4, &out)
+            .ok()?;
+        wic_png(&wic, &mem)
+    }
+}
+
+/// How hard `hicon_png_crisp` sharpens (PIL's SHARPEN, which YASB uses, is 1.0).
+const TRAY_SHARPEN: f32 = 0.5;
+
+/// For each output pixel: the first source pixel it reads and the weights from there.
+fn lanczos_weights(src: usize, dst: usize) -> Vec<(usize, Vec<f32>)> {
+    const A: f32 = 3.0;
+    let scale = src as f32 / dst as f32;
+    let fs = scale.max(1.0);
+    let support = A * fs;
+    let kern = |x: f32| -> f32 {
+        if x.abs() < 1e-6 {
+            1.0
+        } else if x.abs() >= A {
+            0.0
+        } else {
+            let p = std::f32::consts::PI * x;
+            A * p.sin() * (p / A).sin() / (p * p)
+        }
+    };
+    (0..dst)
+        .map(|i| {
+            let c = (i as f32 + 0.5) * scale;
+            let lo = (c - support).floor().max(0.0) as usize;
+            let hi = ((c + support).ceil() as usize).min(src);
+            let mut ws: Vec<f32> = (lo..hi).map(|j| kern((j as f32 + 0.5 - c) / fs)).collect();
+            let sum: f32 = ws.iter().sum();
+            if sum.abs() > 1e-6 {
+                ws.iter_mut().for_each(|v| *v /= sum);
+            }
+            (lo, ws)
+        })
+        .collect()
+}
+
+fn lanczos_rows(src: &[f32], w: usize, h: usize, tw: usize) -> Vec<f32> {
+    let wt = lanczos_weights(w, tw);
+    let mut out = vec![0.0f32; tw * h * 4];
+    for y in 0..h {
+        for (x, (lo, ws)) in wt.iter().enumerate() {
+            for c in 0..4 {
+                let mut acc = 0.0;
+                for (k, wv) in ws.iter().enumerate() {
+                    acc += src[(y * w + lo + k) * 4 + c] * wv;
+                }
+                out[(y * tw + x) * 4 + c] = acc;
+            }
+        }
+    }
+    out
+}
+
+fn lanczos_cols(src: &[f32], w: usize, h: usize, th: usize) -> Vec<f32> {
+    let wt = lanczos_weights(h, th);
+    let mut out = vec![0.0f32; w * th * 4];
+    for (y, (lo, ws)) in wt.iter().enumerate() {
+        for x in 0..w {
+            for c in 0..4 {
+                let mut acc = 0.0;
+                for (k, wv) in ws.iter().enumerate() {
+                    acc += src[((lo + k) * w + x) * 4 + c] * wv;
+                }
+                out[(y * w + x) * 4 + c] = acc;
+            }
+        }
+    }
+    out
+}
+
+/// Each pixel pushed away from the mean of its 8 neighbours by `amount`, on premultiplied
+/// pixels, then clamped so colour never exceeds alpha.
+fn sharpen_premul(src: &[f32], w: usize, h: usize, amount: f32) -> Vec<u8> {
+    let at = |x: isize, y: isize, c: usize| -> f32 {
+        let x = x.clamp(0, w as isize - 1) as usize;
+        let y = y.clamp(0, h as isize - 1) as usize;
+        src[(y * w + x) * 4 + c]
+    };
+    let mut out = vec![0u8; w * h * 4];
+    for y in 0..h as isize {
+        for x in 0..w as isize {
+            let mut px = [0.0f32; 4];
+            for (c, v) in px.iter_mut().enumerate() {
+                let mut sum = 0.0;
+                for dy in -1..=1 {
+                    for dx in -1..=1 {
+                        if dx != 0 || dy != 0 {
+                            sum += at(x + dx, y + dy, c);
+                        }
+                    }
+                }
+                let me = at(x, y, c);
+                *v = me + amount * (me - sum / 8.0);
+            }
+            let a = px[3].clamp(0.0, 255.0);
+            let i = (y as usize * w + x as usize) * 4;
+            for c in 0..3 {
+                out[i + c] = px[c].clamp(0.0, a).round() as u8;
+            }
+            out[i + 3] = a.round() as u8;
+        }
+    }
+    out
+}
+
+unsafe fn wic_png(
+    wic: &windows::Win32::Graphics::Imaging::IWICImagingFactory,
+    bmp: &windows::Win32::Graphics::Imaging::IWICBitmap,
+) -> Option<Arc<Vec<u8>>> {
+    use windows::Win32::Graphics::Imaging::{
+        GUID_ContainerFormatPng, GUID_WICPixelFormat32bppBGRA, IWICBitmapFrameEncode,
+        WICBitmapEncoderNoCache,
+    };
+    use windows::Win32::System::Com::StructuredStorage::{
+        CreateStreamOnHGlobal, GetHGlobalFromStream, IPropertyBag2,
+    };
+    use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+    let (mut w, mut h) = (0u32, 0u32);
+    bmp.GetSize(&mut w, &mut h).ok()?;
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let stream = CreateStreamOnHGlobal(None, true).ok()?;
+    let enc = wic
+        .CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null())
+        .ok()?;
+    enc.Initialize(&stream, WICBitmapEncoderNoCache).ok()?;
+    let mut frame: Option<IWICBitmapFrameEncode> = None;
+    let mut props: Option<IPropertyBag2> = None;
+    enc.CreateNewFrame(&mut frame, &mut props).ok()?;
+    let frame = frame?;
+    frame.Initialize(props.as_ref()).ok()?;
+    frame.SetSize(w, h).ok()?;
+    let mut fmt = GUID_WICPixelFormat32bppBGRA;
+    frame.SetPixelFormat(&mut fmt).ok()?;
+    frame.WriteSource(bmp, std::ptr::null()).ok()?;
+    frame.Commit().ok()?;
+    enc.Commit().ok()?;
+    let mut written = 0u64;
+    stream
+        .Seek(0, windows::Win32::System::Com::STREAM_SEEK_CUR, Some(&mut written))
+        .ok()?;
+    let hg = GetHGlobalFromStream(&stream).ok()?;
+    let len = GlobalSize(hg).min(written as usize);
+    let p = GlobalLock(hg) as *const u8;
+    if p.is_null() || len == 0 {
+        return None;
+    }
+    let bytes = std::slice::from_raw_parts(p, len).to_vec();
+    let _ = GlobalUnlock(hg);
+    Some(Arc::new(bytes))
 }
 
 fn sanitize_notif_text(raw: &str, max_chars: usize) -> String {
@@ -234,7 +744,7 @@ fn is_generic_brand_title(brand: &str, clean_tab: &str) -> bool {
     t.is_empty() || t.eq_ignore_ascii_case(brand)
 }
 
-fn window_exe_name(hwnd: HWND) -> Option<String> {
+pub fn window_exe_name(hwnd: HWND) -> Option<String> {
     unsafe {
         let mut pid = 0u32;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
@@ -263,7 +773,7 @@ fn window_exe_name(hwnd: HWND) -> Option<String> {
 
 /// Reliably restores and brings `hwnd` to the foreground even when called from a
 /// non-activating (`WS_EX_NOACTIVATE`) overlay process!
-unsafe fn bring_window_to_front(hwnd: HWND) {
+pub unsafe fn bring_window_to_front(hwnd: HWND) {
     if !IsWindow(hwnd).as_bool() {
         return;
     }
@@ -660,13 +1170,21 @@ fn try_select_browser_tab(hwnd: HWND, brand_hint: &str) -> bool {
 }
 
 /// Brings the notification's source browser/app window to the foreground (and switches to the exact tab!).
-pub fn activate_notification_target(target_hwnd: isize, app_match_hint: &str) {
-    let hint = app_match_hint.to_string();
+/// A click on a notification: the conversation, picture... it is about, else the app's window.
+pub fn activate_notification_target(n: NotifBanner) {
+    let (target_hwnd, hint) = (n.target_hwnd, n.app_match_hint.clone());
     let _ = std::thread::Builder::new()
         .name("notif-activate".to_string())
         .stack_size(256 * 1024)
         .spawn(move || unsafe {
             let com_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
+            if crate::notif_click::open(&n) && target_hwnd == 0 {
+                if com_ok {
+                    CoUninitialize();
+                }
+                return;
+            }
             if target_hwnd != 0 {
                 let hwnd = HWND(target_hwnd as *mut _);
                 if IsWindow(hwnd).as_bool() {
@@ -714,11 +1232,10 @@ pub fn activate_notification_target(target_hwnd: isize, app_match_hint: &str) {
                     let mut wins = Vec::with_capacity(4);
                     let mut tmp_cache = HashMap::new();
                     collect_browser_windows(&mut wins, &mut tmp_cache);
-                    for hwnd in wins {
-                        if try_select_browser_tab(hwnd, &hint) {
-                            bring_window_to_front(hwnd);
-                            break;
-                        }
+                    if let Some(hwnd) = wins.into_iter().find(|h| try_select_browser_tab(*h, &hint)) {
+                        bring_window_to_front(hwnd);
+                    } else {
+                        crate::notif_click::start_sender(n.toast_id);
                     }
                 }
             }
@@ -1686,6 +2203,9 @@ fn poll_winrt_toasts(
                 target_hwnd: 0,
                 app_match_hint: hint,
                 unread_count: 0,
+                icon_png: read_app_logo(&n),
+                toast_id: id,
+                popup_hwnd: 0,
             });
         }
     }
@@ -1726,6 +2246,11 @@ pub fn start_notification_service(
             let mut winrt_event_attached = false;
             let mut winrt_seeded = false;
             let mut toast_dirty = true;
+            // Without the event: the notification database as last seen, the reads still due
+            // since it changed, and the last read.
+            let mut db_stamp = None;
+            let mut toast_reads = 0u8;
+            let mut last_toast_read = Instant::now();
             let mut seen_toasts: HashMap<u32, ToastSig> = HashMap::new();
             let mut last_access_check = Instant::now() - Duration::from_secs(30);
 
@@ -1797,8 +2322,21 @@ pub fn start_notification_service(
                 let mut fresh_banner: Option<NotifBanner> = None;
 
                 // 1. Event-driven WinRT Windows Action Center Toasts (0 polling when NotificationChanged is attached!)
-                if winrt_allowed && (toast_dirty || !winrt_event_attached) {
+                // Windows refuses that event to unpackaged apps. Reading every toast is costly, so
+                // then it is done only when the notification database changed (twice, as the list
+                // can lag behind it), and every 10 s in case a change was missed.
+                if winrt_allowed && !winrt_event_attached && !toast_dirty {
+                    let stamp = crate::wpn_win::db_stamp();
+                    if stamp.is_none() || stamp != db_stamp {
+                        db_stamp = stamp;
+                        toast_reads = 2;
+                    }
+                    toast_dirty = toast_reads > 0 || last_toast_read.elapsed() >= Duration::from_secs(10);
+                    toast_reads = toast_reads.saturating_sub(1);
+                }
+                if winrt_allowed && toast_dirty {
                     toast_dirty = false;
+                    last_toast_read = Instant::now();
                     if let Some(ref listener) = winrt_listener {
                         fresh_banner = poll_winrt_toasts(
                             listener,
@@ -1811,11 +2349,11 @@ pub fn start_notification_service(
 
                 // 2. Background & Active Browser Tab Watcher using cached TabStrip + FindAllBuildCache
                 // (ZERO web DOM traversal, ZERO Electron UIA traffic, adaptive backoff when idle!)
-                collect_browser_windows(&mut browser_wins, &mut browser_hwnd_cache);
                 let uia_interval = Duration::from_secs(8);
 
                 if !tabs_seeded || last_uia_scan.elapsed() >= uia_interval {
                     last_uia_scan = Instant::now();
+                    collect_browser_windows(&mut browser_wins, &mut browser_hwnd_cache);
                     if !browser_wins.is_empty() && !uia_attempted {
                         uia_attempted = true;
                         uia_scanner = UiaTabScanner::new();
@@ -1852,6 +2390,7 @@ pub fn start_notification_service(
                                     target_hwnd: tab_hwnd,
                                     app_match_hint: brand.to_string(),
                                     unread_count: count,
+                                    ..Default::default()
                                 });
                             }
                         }

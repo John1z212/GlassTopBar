@@ -755,11 +755,8 @@ impl MacApp {
                     }
                     self.ui.dirty = true;
                 }
-                UiEffect::ActivateNotification {
-                    target_hwnd,
-                    app_match_hint,
-                } => {
-                    notifications::activate_notification_target(target_hwnd, &app_match_hint);
+                UiEffect::ActivateNotification(n) => {
+                    notifications::activate_notification_target(n.target_hwnd, &n.app_match_hint);
                 }
                 UiEffect::ActivateMediaSource => {
                     notifications::activate_media_target(
@@ -778,6 +775,23 @@ impl MacApp {
                 UiEffect::StartFileDragOut(path) => {
                     let _ = system::start_file_drag_out(&path);
                 }
+                UiEffect::SetAudioInputDevice(_) => {}
+                UiEffect::RefreshMic
+                | UiEffect::SetMicVolume(_)
+                | UiEffect::ToggleMicMute
+                | UiEffect::LockWorkstation
+                | UiEffect::Power(_)
+                | UiEffect::OpenRecycleBin
+                | UiEffect::SetKbdLayout(_)
+                | UiEffect::WifiRescan
+                | UiEffect::OpenSettings(_)
+                | UiEffect::EndApp(_)
+                | UiEffect::WidgetWant(_)
+                | UiEffect::WifiCmd(_)
+                | UiEffect::SetBluetooth(_)
+                | UiEffect::CopyLook(_)
+                | UiEffect::PasteLook
+                | UiEffect::TrayClick(..) => {}
                 UiEffect::TrimRam => {
                     self.renderer.trim_gpu_memory();
                     perf::trim_process_working_set();

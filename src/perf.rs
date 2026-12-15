@@ -66,6 +66,55 @@ pub fn resolve_hit_test_hz(detected_hz: u32, configured_hit_hz: u32, configured_
     resolve_fps_target(detected_hz, configured_fps).clamp(60, 360)
 }
 
+/// When to wake for an animation frame that should reach the screen `frames` refreshes after
+/// the one about to be drawn now, when every frame stays at least `interval` refreshes on screen
+/// (the present waits for that): just after the refresh `interval` before it, so the frame has
+/// almost all of that time to be drawn. Follows DWM's own refresh clock, so frames don't drift
+/// against the display (a timer alone lands them 2 or 3, 5 or 6 refreshes apart in turn).
+/// `None` without DWM timing, or when DWM follows another display than the one the window is on
+/// (its refreshes are then not the ones `frames` counts).
+pub fn next_frame_wake(frames: u64, interval: u64, refresh_hz: u32) -> Option<std::time::Instant> {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Graphics::Dwm::{DwmGetCompositionTimingInfo, DWM_TIMING_INFO};
+    use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+
+    let mut info = DWM_TIMING_INFO {
+        cbSize: std::mem::size_of::<DWM_TIMING_INFO>() as u32,
+        ..Default::default()
+    };
+    let (mut now, mut freq) = (0i64, 0i64);
+    unsafe {
+        DwmGetCompositionTimingInfo(HWND::default(), &mut info).ok()?;
+        QueryPerformanceCounter(&mut now).ok()?;
+        QueryPerformanceFrequency(&mut freq).ok()?;
+    }
+    let period = info.qpcRefreshPeriod as i64;
+    if period <= 0 || freq <= 0 {
+        return None;
+    }
+    let dwm_hz = freq as f64 / period as f64;
+    if (dwm_hz - refresh_hz as f64).abs() > refresh_hz as f64 * 0.05 {
+        return None;
+    }
+    let vblank = info.qpcVBlank as i64;
+    // The refresh the frame drawn now shows on: the next one, but not before the last frame has
+    // been up for `interval` refreshes. Then `frames` refreshes later.
+    use std::sync::atomic::{AtomicI64, Ordering};
+    static LAST_SHOWN: AtomicI64 = AtomicI64::new(0);
+    let next = vblank + ((now - vblank).div_euclid(period) + 1) * period;
+    let held = LAST_SHOWN.load(Ordering::Relaxed) + interval.max(1) as i64 * period;
+    let shown = if held > next && held - next < 4 * period {
+        held
+    } else {
+        next
+    };
+    LAST_SHOWN.store(shown, Ordering::Relaxed);
+    let target = shown + frames.max(1) as i64 * period;
+    let wake = target - interval.clamp(1, frames.max(1)) as i64 * period + period / 5;
+    let us = ((wake - now).max(0) as f64 * 1_000_000.0 / freq as f64) as u64;
+    Some(std::time::Instant::now() + std::time::Duration::from_micros(us))
+}
+
 /// Detects the primary monitor's native refresh rate using DWM + GDI EnumDisplaySettingsW.
 pub fn detect_monitor_refresh_hz() -> u32 {
     use windows::Win32::Foundation::HWND;

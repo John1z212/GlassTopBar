@@ -209,6 +209,15 @@ pub struct CompositionBackdrop {
     clip_geom: CompositionRoundedRectangleGeometry,
     content_visual: SpriteVisual,
     last_rect: (f32, f32, f32, f32, f32, f32),
+    /// Top Bar mode: second blurred-backdrop sprite (same brush) under the full-width bar bubble.
+    bar_visual: Option<(SpriteVisual, CompositionRoundedRectangleGeometry)>,
+    bar_last: (f32, f32, f32, f32, f32),
+    /// Near-invisible backdrop strip under the bar (see `update_bar`).
+    bar_reach: Option<SpriteVisual>,
+    /// Top Bar popup and notification card: a blurred-backdrop sprite each (same brush), above the
+    /// Island's.
+    panel_visual: [Option<(SpriteVisual, CompositionRoundedRectangleGeometry)>; 2],
+    panel_last: [(f32, f32, f32, f32, f32, f32); 2],
 }
 
 impl Drop for CompositionBackdrop {
@@ -228,12 +237,19 @@ fn build_blur_brush(
 ) -> Result<windows::UI::Composition::CompositionEffectBrush, String> {
     let src_param = CompositionEffectSourceParameter::Create(&HSTRING::from("backdrop"))
         .map_err(|e| e.to_string())?;
-    let blur: IGraphicsEffectSource = GaussianBlurEffect {
-        name: Mutex::new(HSTRING::from("Blur")),
-        blur_amount: blur_sigma,
-        source: src_param.cast().map_err(|e| e.to_string())?,
-    }
-    .into();
+    let backdrop: IGraphicsEffectSource = src_param.cast().map_err(|e| e.to_string())?;
+    // The host backdrop is already blurred by Windows: a sigma of 0 uses it as it is (no
+    // second blur pass for DWM to redo whenever what is behind changes).
+    let blur: IGraphicsEffectSource = if blur_sigma > 0.0 {
+        GaussianBlurEffect {
+            name: Mutex::new(HSTRING::from("Blur")),
+            blur_amount: blur_sigma,
+            source: backdrop,
+        }
+        .into()
+    } else {
+        backdrop
+    };
     let sat: IGraphicsEffect = SaturationEffect {
         name: Mutex::new(HSTRING::from("Sat")),
         saturation,
@@ -286,7 +302,7 @@ impl CompositionBackdrop {
             let host_backdrop = compositor
                 .CreateHostBackdropBrush()
                 .map_err(|e| format!("CreateHostBackdropBrush failed: {e}"))?;
-            let clear_brush = build_blur_brush(&compositor, &host_backdrop, 5.5, 1.55)?;
+            let clear_brush = build_blur_brush(&compositor, &host_backdrop, 0.0, 1.55)?;
 
             let backdrop_visual = compositor
                 .CreateSpriteVisual()
@@ -348,6 +364,11 @@ impl CompositionBackdrop {
                 clip_geom,
                 content_visual,
                 last_rect: (-1.0, -1.0, -1.0, -1.0, -1.0, -1.0),
+                bar_visual: None,
+                bar_last: (-1.0, -1.0, -1.0, -1.0, -1.0),
+                bar_reach: None,
+                panel_visual: [None, None],
+                panel_last: [(-1.0, -1.0, -1.0, -1.0, -1.0, -1.0); 2],
             })
         }
     }
@@ -366,6 +387,163 @@ impl CompositionBackdrop {
             } else {
                 let _ = self.backdrop_visual.SetBrush(&self.clear_brush);
             }
+            if let Some((ref v, _)) = self.bar_visual {
+                let _ = v.SetBrush(&self.current_brush());
+            }
+            if let Some(ref v) = self.bar_reach {
+                let _ = v.SetBrush(&self.current_brush());
+            }
+            for (v, _) in self.panel_visual.iter().flatten() {
+                let _ = v.SetBrush(&self.current_brush());
+            }
+        }
+    }
+
+    /// Blurred backdrop of panel `i` (0 popup, 1 notification card) under its morphing rounded
+    /// rect (`Some((x, y, w, h, r))` in window DIPs) with `opacity`, or hidden (`None`).
+    pub fn update_panel(
+        &mut self,
+        i: usize,
+        rect: Option<(f32, f32, f32, f32, f32)>,
+        dpi_scale: f32,
+        opacity: f32,
+    ) {
+        let op = opacity.clamp(0.0, 1.0);
+        let Some((x, y, w, h, r)) = rect.filter(|_| op > 0.005) else {
+            if let Some((ref v, _)) = self.panel_visual[i] {
+                if self.panel_last[i].5 != 0.0 {
+                    let _ = v.SetIsVisible(false);
+                }
+            }
+            self.panel_last[i] = (-1.0, -1.0, -1.0, -1.0, -1.0, 0.0);
+            return;
+        };
+        if self.panel_visual[i].is_none() {
+            let brush = self.current_brush();
+            let created = (|| -> windows::core::Result<_> {
+                let v = self.compositor.CreateSpriteVisual()?;
+                v.SetBrush(&brush)?;
+                let geom = self.compositor.CreateRoundedRectangleGeometry()?;
+                let clip = self.compositor.CreateGeometricClipWithGeometry(&geom)?;
+                v.SetClip(&clip)?;
+                self._root
+                    .Children()?
+                    .InsertAbove(&v, &self.backdrop_visual)?;
+                Ok((v, geom))
+            })();
+            match created {
+                Ok(pair) => self.panel_visual[i] = Some(pair),
+                Err(_) => return,
+            }
+        }
+        let px = x * dpi_scale;
+        let py = y * dpi_scale;
+        let pw = (w * dpi_scale).max(1.0);
+        let ph = (h * dpi_scale).max(1.0);
+        let pr = (r * dpi_scale).min(pw * 0.5).min(ph * 0.5).max(0.0);
+        let (lx, ly, lw, lh, lr, lo) = self.panel_last[i];
+        if (px - lx).abs() < 0.2
+            && (py - ly).abs() < 0.2
+            && (pw - lw).abs() < 0.2
+            && (ph - lh).abs() < 0.2
+            && (pr - lr).abs() < 0.2
+            && (op - lo).abs() < 0.005
+        {
+            return;
+        }
+        self.panel_last[i] = (px, py, pw, ph, pr, op);
+        if let Some((ref v, ref geom)) = self.panel_visual[i] {
+            let _ = v.SetOffset(Vector3 {
+                X: px,
+                Y: py,
+                Z: 0.0,
+            });
+            let _ = v.SetSize(Vector2 { X: pw, Y: ph });
+            let _ = v.SetOpacity(op);
+            let _ = v.SetIsVisible(true);
+            let _ = geom.SetSize(Vector2 { X: pw, Y: ph });
+            let _ = geom.SetCornerRadius(Vector2 { X: pr, Y: pr });
+        }
+    }
+
+    fn current_brush(&self) -> windows::UI::Composition::CompositionEffectBrush {
+        if self.using_frosted {
+            if let Some(ref fb) = self.frosted_brush {
+                return fb.clone();
+            }
+        }
+        self.clear_brush.clone()
+    }
+
+    /// Top Bar mode: shows the same real-time blurred backdrop under the full-width bar bubble
+    /// (`Some((x, y, w, h, r))` in DIPs), or hides it (`None`). Sits below the Island backdrop.
+    pub fn update_bar(&mut self, rect: Option<(f32, f32, f32, f32, f32)>, dpi_scale: f32) {
+        let Some((x, y, w, h, r)) = rect else {
+            if let Some((ref v, _)) = self.bar_visual {
+                let _ = v.SetIsVisible(false);
+            }
+            if let Some(ref v) = self.bar_reach {
+                let _ = v.SetIsVisible(false);
+            }
+            self.bar_last = (-1.0, -1.0, -1.0, -1.0, -1.0);
+            return;
+        };
+        if self.bar_visual.is_none() {
+            let brush = self.current_brush();
+            let created = (|| -> windows::core::Result<_> {
+                let v = self.compositor.CreateSpriteVisual()?;
+                v.SetBrush(&brush)?;
+                let geom = self.compositor.CreateRoundedRectangleGeometry()?;
+                let clip = self.compositor.CreateGeometricClipWithGeometry(&geom)?;
+                v.SetClip(&clip)?;
+                self._root.Children()?.InsertAtBottom(&v)?;
+                Ok((v, geom))
+            })();
+            match created {
+                Ok(pair) => self.bar_visual = Some(pair),
+                Err(_) => return,
+            }
+            // DWM blurs the backdrop only inside the bounds of the window's backdrop visuals. A
+            // near-invisible strip under the bar keeps those bounds reaching below the bar at all
+            // times, so the bar's blur does not shift when the Island popup's backdrop appears.
+            self.bar_reach = (|| -> windows::core::Result<_> {
+                let v = self.compositor.CreateSpriteVisual()?;
+                v.SetBrush(&brush)?;
+                v.SetOpacity(0.01)?;
+                self._root.Children()?.InsertAtBottom(&v)?;
+                Ok(v)
+            })()
+            .ok();
+        }
+        let px = (x * dpi_scale).round();
+        let py = (y * dpi_scale).round();
+        let pw = (w * dpi_scale).round().max(1.0);
+        let ph = (h * dpi_scale).round().max(1.0);
+        let pr = (r * dpi_scale).min(pw * 0.5).min(ph * 0.5).max(0.0);
+        if self.bar_last == (px, py, pw, ph, pr) {
+            return;
+        }
+        self.bar_last = (px, py, pw, ph, pr);
+        if let Some((ref v, ref geom)) = self.bar_visual {
+            let _ = v.SetOffset(Vector3 {
+                X: px,
+                Y: py,
+                Z: 0.0,
+            });
+            let _ = v.SetSize(Vector2 { X: pw, Y: ph });
+            let _ = v.SetIsVisible(true);
+            let _ = geom.SetSize(Vector2 { X: pw, Y: ph });
+            let _ = geom.SetCornerRadius(Vector2 { X: pr, Y: pr });
+        }
+        if let Some(ref v) = self.bar_reach {
+            let reach = (64.0 * dpi_scale).round();
+            let _ = v.SetOffset(Vector3 {
+                X: px,
+                Y: py + ph,
+                Z: 0.0,
+            });
+            let _ = v.SetSize(Vector2 { X: pw, Y: reach });
+            let _ = v.SetIsVisible(true);
         }
     }
 

@@ -94,12 +94,18 @@ enum MediaMsg {
     Cmd(MediaCommand),
     PropsChanged,
     SmcEvent,
+    /// A cover found online for the track with this key.
+    Cover(String, Vec<u8>),
 }
 
+#[derive(Clone)]
 pub struct MediaController {
     pub latest: Arc<Mutex<MediaInfo>>,
     tx: Sender<MediaMsg>,
     web_browsing_mode: Arc<AtomicBool>,
+    find_covers: Arc<AtomicBool>,
+    /// Session ids (`SourceAppUserModelId`) the user hid from the island.
+    hidden_apps: Arc<Mutex<Vec<String>>>,
 }
 
 impl MediaController {
@@ -112,6 +118,22 @@ impl MediaController {
         if prev != enabled {
             let _ = self.tx.send(MediaMsg::PropsChanged);
         }
+    }
+
+    pub fn set_find_covers(&self, enabled: bool) {
+        if self.find_covers.swap(enabled, Ordering::Relaxed) != enabled {
+            let _ = self.tx.send(MediaMsg::PropsChanged);
+        }
+    }
+
+    pub fn set_hidden_apps(&self, ids: Vec<String>) {
+        if let Ok(mut cur) = self.hidden_apps.lock() {
+            if *cur == ids {
+                return;
+            }
+            *cur = ids;
+        }
+        let _ = self.tx.send(MediaMsg::PropsChanged);
     }
 }
 
@@ -171,14 +193,17 @@ fn prettify_app_id(raw: &str) -> String {
     if contains_ascii_ci(raw, "youtube") {
         return "YouTube".to_string();
     }
-    let cleaned = raw
-        .split('!')
-        .next()
-        .unwrap_or(raw)
-        .split('.')
-        .next_back()
-        .unwrap_or(raw)
-        .trim_end_matches(".exe");
+    // Windows' own Media Player still carries its old package name.
+    if contains_ascii_ci(raw, "zunemusic") {
+        return "Media Player".to_string();
+    }
+    let id = raw.split('!').next().unwrap_or(raw);
+    // "foobar2000.exe" is foobar2000, not "exe".
+    let id = match id.len().checked_sub(4).and_then(|n| id.split_at_checked(n)) {
+        Some((stem, ext)) if ext.eq_ignore_ascii_case(".exe") => stem,
+        _ => id,
+    };
+    let cleaned = id.split('.').next_back().unwrap_or(id);
     if cleaned.is_empty() {
         "Media".to_string()
     } else {
@@ -377,14 +402,12 @@ struct ThumbnailTracker {
 }
 
 impl ThumbnailTracker {
-    fn on_track_changed(&mut self, now: Instant, allow_same_art_after_grace: bool) {
+    /// `stale_grace`: how long the previous track's exact artwork is held back before it is
+    /// accepted as this track's own; `None` rejects it for good (see `stale_allow_after`).
+    fn on_track_changed(&mut self, now: Instant, stale_grace: Option<Duration>) {
         if self.current_hash != 0 {
             self.stale_prev_hash = self.current_hash;
-            self.stale_allow_after = if allow_same_art_after_grace {
-                Some(now + THUMB_STALE_REJECT_WINDOW)
-            } else {
-                None
-            };
+            self.stale_allow_after = stale_grace.map(|g| now + g);
         } else {
             self.stale_prev_hash = 0;
             self.stale_allow_after = None;
@@ -406,8 +429,10 @@ impl ThumbnailTracker {
         self.retry_until.is_some_and(|u| now < u)
     }
 
+    /// Also keeps re-reading (at the media loop's own cadence) while the current track has no
+    /// artwork yet: Spotify sometimes publishes a track's cover minutes late, with no event.
     fn should_read(&self, track_changed: bool, props_changed: bool) -> bool {
-        track_changed || props_changed || self.retry_until.is_some()
+        track_changed || props_changed || self.retry_until.is_some() || self.current_id == 0
     }
 
     fn apply_bytes(&mut self, bytes: Option<Arc<Vec<u8>>>, now: Instant) -> Option<Arc<Vec<u8>>> {
@@ -556,6 +581,59 @@ impl PlayingMusicGuard {
             None
         }
     }
+}
+
+/// Web page titles of social / chat sites: what plays there is a post or a clip, not a song.
+const SOCIAL_SITES: &[&str] = &[
+    "facebook", "instagram", "threads", "tiktok", "messenger", "zalo", "discord", "telegram",
+    "reddit", "twitter", "x", "linkedin", "pinterest",
+];
+const SOCIAL_HOSTS: &[&str] = &[
+    "facebook.com", "fb.watch", "fb.com", "instagram.com", "threads.com", "threads.net", "tiktok.com",
+    "messenger.com", "zalo.me", "discord.com", "telegram.org", "reddit.com", "twitter.com", "x.com",
+    "linkedin.com", "pinterest.com",
+];
+
+/// A page title that is a social site's name, or ends with it ("Reels | Facebook", "(3) Facebook").
+fn is_social_page_title(title: &str) -> bool {
+    let low = strip_leading_notif_badge(title).trim().to_lowercase();
+    if SOCIAL_SITES.contains(&low.as_str()) {
+        return true;
+    }
+    ["|", "-", "\u{2013}", "\u{2022}", "/"].iter().any(|sep| {
+        low.rsplit_once(sep).is_some_and(|(head, site)| {
+            head.ends_with(' ') && site.starts_with(' ') && SOCIAL_SITES.contains(&site.trim())
+        })
+    })
+}
+
+/// Browser media that isn't a song to look lyrics up for: a social site's post or clip, or a page
+/// that names neither an artist nor a length (its title alone matches unrelated songs: a video
+/// called just "Facebook" finds the songs of that name). Chromium puts the site's address in
+/// `artist` when the page names none.
+pub fn is_lyricless_web_media(m: &MediaInfo) -> bool {
+    if !is_browser_app_id(&m.raw_app_id) {
+        return false;
+    }
+    let artist = m.artist.trim().to_lowercase();
+    let host = artist
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .trim_end_matches('/');
+    let is_host = !host.contains(char::is_whitespace)
+        && host
+            .rsplit_once('.')
+            .is_some_and(|(n, tld)| !n.is_empty() && tld.len() >= 2 && tld.bytes().all(|b| b.is_ascii_alphabetic()));
+    let social_host = is_host
+        && SOCIAL_HOSTS
+            .iter()
+            .any(|h| host == *h || host.strip_suffix(h).is_some_and(|p| p.ends_with('.')));
+    social_host
+        || is_social_page_title(&m.title)
+        || m.browser_tab_hint
+            .as_ref()
+            .is_some_and(|t| is_social_page_title(&t.tab_title))
+        || ((artist.is_empty() || is_host) && m.duration_secs < 45.0)
 }
 
 /// Used ONLY when `web_browsing_mode` is enabled in Settings Studio: detects short social/feed
@@ -744,8 +822,63 @@ fn is_ignored_ghost_app(raw_app_id: &str) -> bool {
         || contains_ascii_ci(raw_app_id, "windows.internal")
 }
 
+/// A session picked by hand stops holding the island once it isn't playing and another app has
+/// just started to (`was_playing` = the apps playing at the last look).
+fn pin_is_over(pin: &str, playing: &[String], was_playing: &[String]) -> bool {
+    !playing.iter().any(|p| p == pin) && playing.iter().any(|p| !was_playing.contains(p))
+}
+
+fn session_app_id(s: &GlobalSystemMediaTransportControlsSession) -> String {
+    s.SourceAppUserModelId()
+        .map(|v| v.to_string())
+        .unwrap_or_default()
+}
+
+fn session_is_playing(s: &GlobalSystemMediaTransportControlsSession) -> bool {
+    s.GetPlaybackInfo()
+        .ok()
+        .and_then(|info| info.PlaybackStatus().ok())
+        == Some(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
+}
+
+/// Play/pause events of a session that isn't the one shown, so that it can take over at once.
+struct PlaybackWatch {
+    session: GlobalSystemMediaTransportControlsSession,
+    tok: Option<EventRegistrationToken>,
+}
+
+impl PlaybackWatch {
+    fn attach(session: GlobalSystemMediaTransportControlsSession, tx: &Sender<MediaMsg>) -> Self {
+        let tx = tx.clone();
+        let tok = session
+            .PlaybackInfoChanged(&TypedEventHandler::<
+                GlobalSystemMediaTransportControlsSession,
+                PlaybackInfoChangedEventArgs,
+            >::new(move |_, _| {
+                let _ = tx.send(MediaMsg::SmcEvent);
+                Ok(())
+            }))
+            .ok();
+        Self { session, tok }
+    }
+}
+
+impl Drop for PlaybackWatch {
+    fn drop(&mut self) {
+        if let Some(tok) = self.tok.take() {
+            let _ = self.session.RemovePlaybackInfoChanged(tok);
+        }
+    }
+}
+
+/// The user hid this app from the island.
+fn is_hidden_app(hidden: &[String], raw_app_id: &str) -> bool {
+    hidden.iter().any(|h| h.eq_ignore_ascii_case(raw_app_id))
+}
+
 fn collect_real_sessions(
     manager: &GlobalSystemMediaTransportControlsSessionManager,
+    hidden: &[String],
 ) -> Result<Vec<GlobalSystemMediaTransportControlsSession>, ()> {
     let sessions = manager.GetSessions().map_err(|_| ())?;
     let raw_count = sessions.Size().unwrap_or(0) as usize;
@@ -756,7 +889,7 @@ fn collect_real_sessions(
                 .SourceAppUserModelId()
                 .map(|v| v.to_string())
                 .unwrap_or_default();
-            if is_ignored_ghost_app(&id) {
+            if is_ignored_ghost_app(&id) || is_hidden_app(hidden, &id) {
                 continue;
             }
             real.push(s);
@@ -770,8 +903,9 @@ fn pick_session(
     pinned_app_id: &mut Option<String>,
     active_app_id: Option<&str>,
     exclude_app_id: Option<&str>,
+    hidden: &[String],
 ) -> Result<(Option<GlobalSystemMediaTransportControlsSession>, usize, usize), ()> {
-    let sessions = collect_real_sessions(manager)?;
+    let sessions = collect_real_sessions(manager, hidden)?;
     let count = sessions.len();
     if count == 0 {
         *pinned_app_id = None;
@@ -837,12 +971,13 @@ fn execute_command(
     manager: &Option<GlobalSystemMediaTransportControlsSessionManager>,
     pinned_app_id: &mut Option<String>,
     active_app_id: Option<&str>,
+    hidden: &[String],
 ) {
     let mut handled_by_smtc = false;
     if let Some(ref mgr) = manager {
         match cmd {
             MediaCommand::SwitchSession(delta) => {
-                if let Ok(sessions) = collect_real_sessions(mgr) {
+                if let Ok(sessions) = collect_real_sessions(mgr, hidden) {
                     let app_ids: Vec<String> = sessions
                         .iter()
                         .map(|s| {
@@ -866,7 +1001,7 @@ fn execute_command(
                 handled_by_smtc = true;
             }
             ref other => {
-                if let Ok((Some(s), _, _)) = pick_session(mgr, pinned_app_id, active_app_id, None) {
+                if let Ok((Some(s), _, _)) = pick_session(mgr, pinned_app_id, active_app_id, None, hidden) {
                     handled_by_smtc = true;
                     match other {
                         MediaCommand::TogglePlay => {
@@ -923,7 +1058,13 @@ fn execute_command(
         }
     }
 
-    if !handled_by_smtc {
+    // A media key would reach a hidden app when its session is the only one left.
+    let only_hidden = !hidden.is_empty()
+        && manager
+            .as_ref()
+            .and_then(|m| collect_real_sessions(m, &[]).ok())
+            .is_some_and(|all| !all.is_empty());
+    if !handled_by_smtc && !only_hidden {
         match cmd {
             MediaCommand::TogglePlay => send_hardware_media_key(VK_MEDIA_PLAY_PAUSE),
             MediaCommand::Next => send_hardware_media_key(VK_MEDIA_NEXT_TRACK),
@@ -1133,11 +1274,10 @@ fn attach_manager_events(
 fn spawn_media_thread(
     hwnd_raw: isize,
     msg_id: u32,
-    latest: Arc<Mutex<MediaInfo>>,
-    tx_events: Sender<MediaMsg>,
+    ctrl: MediaController,
     rx: Receiver<MediaMsg>,
-    web_browsing_mode: Arc<AtomicBool>,
 ) {
+    let MediaController { latest, tx: tx_events, web_browsing_mode, find_covers, hidden_apps } = ctrl;
     let _ = std::thread::Builder::new()
         .name("media-smtc".to_string())
         .stack_size(256 * 1024)
@@ -1151,10 +1291,13 @@ fn spawn_media_thread(
             let mut watched_session: Option<WatchedSession> = None;
             let mut pinned_app_id: Option<String> = None;
             let mut active_app_id: Option<String> = None;
+            let mut was_playing: Vec<String> = Vec::new();
+            let mut other_watches: Vec<PlaybackWatch> = Vec::new();
             let mut cached_track_key = String::new();
             let mut cached_artist = String::new();
             let mut cached_album = String::new();
             let mut thumb_tracker = ThumbnailTracker::default();
+            let mut cover_asked = false;
             let mut playing_music_guard: Option<PlayingMusicGuard> = None;
             let mut session_lost_at: Option<Instant> = None;
             let mut empty_title_since: Option<Instant> = None;
@@ -1181,15 +1324,18 @@ fn spawn_media_thread(
                     }
                 }
 
+                let read_hidden = || hidden_apps.lock().map(|h| h.clone()).unwrap_or_default();
+                let hidden = read_hidden();
                 let mut had_command = false;
                 let mut props_changed = false;
                 let mut had_smtc_event = false;
+                let mut found_cover: Option<(String, Vec<u8>)> = None;
                 let mut handle_msg = |msg: MediaMsg,
                                       mgr: &Option<GlobalSystemMediaTransportControlsSessionManager>,
                                       pinned: &mut Option<String>,
                                       active_id: Option<&str>| match msg {
                     MediaMsg::Cmd(cmd) => {
-                        execute_command(cmd, mgr, pinned, active_id);
+                        execute_command(cmd, mgr, pinned, active_id, &hidden);
                         had_command = true;
                         props_changed = true;
                         had_smtc_event = true;
@@ -1201,6 +1347,7 @@ fn spawn_media_thread(
                     MediaMsg::SmcEvent => {
                         had_smtc_event = true;
                     }
+                    MediaMsg::Cover(key, bytes) => found_cover = Some((key, bytes)),
                 };
 
                 if let Some(msg) = pending_msg.take() {
@@ -1213,6 +1360,8 @@ fn spawn_media_thread(
                     std::thread::sleep(Duration::from_millis(45));
                 }
 
+                // Read again: a message drained above may have changed it.
+                let hidden = read_hidden();
                 let mut next_info = MediaInfo::default();
                 let mut manager_failed = false;
                 let mut hold_previous_ui = false;
@@ -1220,7 +1369,7 @@ fn spawn_media_thread(
                 if let Some(ref mgr) = manager {
                     // Drop any playing-music guard whose browser has closed completely
                     if let Some(ref g) = playing_music_guard {
-                        if let Ok(live) = collect_real_sessions(mgr) {
+                        if let Ok(live) = collect_real_sessions(mgr, &hidden) {
                             let still_open = live.iter().any(|s| {
                                 s.SourceAppUserModelId()
                                     .map(|v| v == g.raw_app_id)
@@ -1232,6 +1381,20 @@ fn spawn_media_thread(
                         }
                     }
 
+                    let others = collect_real_sessions(mgr, &hidden).unwrap_or_default();
+                    let playing: Vec<String> = others
+                        .iter()
+                        .filter(|s| session_is_playing(s))
+                        .map(session_app_id)
+                        .collect();
+                    if pinned_app_id
+                        .as_deref()
+                        .is_some_and(|pin| pin_is_over(pin, &playing, &was_playing))
+                    {
+                        pinned_app_id = None;
+                    }
+                    was_playing = playing;
+
                     let mut skip_feed_app: Option<String> = None;
                     for _attempt in 0..2 {
                         next_info = MediaInfo::default();
@@ -1241,6 +1404,7 @@ fn spawn_media_thread(
                             &mut pinned_app_id,
                             active_app_id.as_deref(),
                             skip_feed_app.as_deref(),
+                            &hidden,
                         ) {
                             Ok((Some(session), idx, count)) => {
                                 session_lost_at = None;
@@ -1341,7 +1505,24 @@ fn spawn_media_thread(
                                     empty_title_since = None;
                                 }
 
-                                if !hold_previous_ui {
+                                // A player that is open with nothing in it isn't media.
+                                let nothing_open = !hold_previous_ui
+                                    && !next_info.is_playing
+                                    && next_info.title.trim().is_empty()
+                                    && pinned_app_id.as_deref() != Some(raw_app_id.as_str());
+                                if nothing_open {
+                                    if count > 1 && skip_feed_app.is_none() {
+                                        skip_feed_app = Some(raw_app_id);
+                                        continue;
+                                    }
+                                    thumb_tracker.reset();
+                                    cached_track_key.clear();
+                                    cached_artist.clear();
+                                    cached_album.clear();
+                                    cached_is_apple_music = false;
+                                    cached_tab_hint = None;
+                                    next_info = MediaInfo::default();
+                                } else if !hold_previous_ui {
                                     let now_inst = Instant::now();
                                     let tl_opt = session.GetTimelineProperties().ok();
                                     let raw_dur_secs = tl_opt
@@ -1457,8 +1638,20 @@ fn spawn_media_thread(
                                             cached_track_key = key;
                                             cached_artist = next_info.artist.clone();
                                             cached_album = next_info.album.clone();
-                                            thumb_tracker
-                                                .on_track_changed(now_inst, allow_same_art);
+                                            // A dedicated player (Spotify...) publishes the new
+                                            // cover within a second, so bytes still identical
+                                            // after the retry window really are this track's art:
+                                            // rejecting them for good left the cover blank after
+                                            // fast skips. Browsers keep the strict rule.
+                                            let stale_grace = if allow_same_art {
+                                                Some(THUMB_STALE_REJECT_WINDOW)
+                                            } else if is_browser_app_id(&next_info.raw_app_id) {
+                                                None
+                                            } else {
+                                                Some(THUMB_RETRY_WINDOW)
+                                            };
+                                            thumb_tracker.on_track_changed(now_inst, stale_grace);
+                                            cover_asked = false;
                                         }
 
                                         if let Some(ref tl) = tl_opt {
@@ -1668,6 +1861,25 @@ fn spawn_media_thread(
                                                 .and_then(read_thumbnail_from_props);
                                             fresh_thumb = thumb_tracker.apply_bytes(bytes, now_inst);
                                         }
+                                        // Spotify leaves some songs without a cover: once the wait
+                                        // for it is over, look for it online, once per play.
+                                        if thumb_tracker.current_id == 0 {
+                                            if let Some((_, bytes)) =
+                                                found_cover.take().filter(|(key, _)| *key == cached_track_key)
+                                            {
+                                                fresh_thumb =
+                                                    thumb_tracker.apply_bytes(Some(Arc::new(bytes)), now_inst);
+                                            } else if !cover_asked
+                                                && !thumb_tracker.is_retrying(now_inst)
+                                                && find_covers.load(Ordering::Relaxed)
+                                                && contains_ascii_ci(&next_info.raw_app_id, "spotify")
+                                                && !next_info.title.trim().is_empty()
+                                                && !next_info.artist.trim().is_empty()
+                                            {
+                                                cover_asked = true;
+                                                find_cover(&cached_track_key, &next_info, &tx_events);
+                                            }
+                                        }
                                         next_info.thumbnail_bytes = fresh_thumb;
                                         next_info.thumbnail_id = thumb_tracker.current_id;
 
@@ -1734,7 +1946,11 @@ fn spawn_media_thread(
                                 // Grace period (2.2s): Chrome tears down the old SMTC session briefly while
                                 // navigating YouTube Video 1 -> Video 2. Hold previous track smoothly so
                                 // "Ready for Music" NEVER flashes between songs!
-                                if !cached_track_key.is_empty() {
+                                // (Not for an app the user just hid: that one goes at once.)
+                                let just_hidden = active_app_id
+                                    .as_deref()
+                                    .is_some_and(|id| is_hidden_app(&hidden, id));
+                                if !cached_track_key.is_empty() && !just_hidden {
                                     let lost = *session_lost_at.get_or_insert_with(Instant::now);
                                     if lost.elapsed() < Duration::from_millis(2200) {
                                         hold_previous_ui = true;
@@ -1750,7 +1966,11 @@ fn spawn_media_thread(
                                     cached_is_apple_music = false;
                                     cached_tab_hint = None;
                                     thumb_tracker.reset();
-                                    if let Some(yt) = detect_youtube_window_fallback() {
+                                    // The window title doesn't say which browser it is.
+                                    let browser_hidden = hidden.iter().any(|h| is_browser_app_id(h));
+                                    if let Some(yt) =
+                                        detect_youtube_window_fallback().filter(|_| !browser_hidden)
+                                    {
                                         next_info = yt;
                                     }
                                 }
@@ -1761,10 +1981,22 @@ fn spawn_media_thread(
                         }
                         break;
                     }
+
+                    let others: Vec<_> = others
+                        .into_iter()
+                        .filter(|s| watched_session.as_ref().is_none_or(|w| w.session != *s))
+                        .collect();
+                    if !other_watches.iter().map(|w| &w.session).eq(others.iter()) {
+                        other_watches = others
+                            .into_iter()
+                            .map(|s| PlaybackWatch::attach(s, &tx_events))
+                            .collect();
+                    }
                 }
 
                 if manager_failed {
                     watched_session = None;
+                    other_watches.clear();
                     manager = None;
                     mgr_events_ok = false;
                 }
@@ -1875,27 +2107,34 @@ fn spawn_media_thread(
         });
 }
 
+/// Looks the song's cover up on a thread of its own, which ends with the answer.
+fn find_cover(track_key: &str, song: &MediaInfo, tx: &Sender<MediaMsg>) {
+    let (key, tx) = (track_key.to_owned(), tx.clone());
+    let (title, artist, album) = (song.title.clone(), song.artist.clone(), song.album.clone());
+    let _ = std::thread::Builder::new().name("cover".to_string()).spawn(move || {
+        if let Some(bytes) = crate::cover::find(&title, &artist, &album) {
+            let _ = tx.send(MediaMsg::Cover(key, bytes));
+        }
+    });
+}
+
 pub fn start_media_service(
     hwnd_raw: isize,
     msg_id: u32,
     initial_web_browsing_mode: bool,
+    initial_find_covers: bool,
+    initial_hidden_apps: Vec<String>,
 ) -> MediaController {
-    let latest = Arc::new(Mutex::new(MediaInfo::default()));
     let (tx, rx) = mpsc::channel();
-    let web_browsing_mode = Arc::new(AtomicBool::new(initial_web_browsing_mode));
-    spawn_media_thread(
-        hwnd_raw,
-        msg_id,
-        latest.clone(),
-        tx.clone(),
-        rx,
-        web_browsing_mode.clone(),
-    );
-    MediaController {
-        latest,
+    let ctrl = MediaController {
+        latest: Arc::new(Mutex::new(MediaInfo::default())),
         tx,
-        web_browsing_mode,
-    }
+        web_browsing_mode: Arc::new(AtomicBool::new(initial_web_browsing_mode)),
+        find_covers: Arc::new(AtomicBool::new(initial_find_covers)),
+        hidden_apps: Arc::new(Mutex::new(initial_hidden_apps)),
+    };
+    spawn_media_thread(hwnd_raw, msg_id, ctrl.clone(), rx);
+    ctrl
 }
 
 #[cfg(test)]
@@ -1946,6 +2185,40 @@ mod tests {
     }
 
     #[test]
+    fn thumbnail_tracker_keeps_polling_until_late_artwork_arrives() {
+        let mut tracker = ThumbnailTracker::default();
+        let t0 = Instant::now();
+        tracker.on_track_changed(t0, None);
+        // Spotify publishes no cover for this track at first, well past the retry window
+        let late = t0 + Duration::from_secs(90);
+        assert!(tracker.apply_bytes(None, late).is_none());
+        assert!(tracker.retry_until.is_none());
+        // ...but the tracker still asks to read on every poll (no event needed)
+        assert!(tracker.should_read(false, false));
+        // The late cover is picked up; after that, idle polls stop reading
+        assert!(tracker.apply_bytes(Some(Arc::new(vec![7u8; 32])), late).is_some());
+        assert!(!tracker.should_read(false, false));
+    }
+
+    #[test]
+    fn thumbnail_tracker_accepts_dedicated_player_art_after_retry_window() {
+        let mut tracker = ThumbnailTracker::default();
+        let t0 = Instant::now();
+        let art = Arc::new(vec![9u8; 48]);
+        tracker.on_track_changed(t0, None);
+        assert!(tracker.apply_bytes(Some(art.clone()), t0).is_some());
+        // Fast skip in Spotify: the cover read for the previous title was really this one's
+        let t1 = t0 + Duration::from_millis(300);
+        tracker.on_track_changed(t1, Some(THUMB_RETRY_WINDOW));
+        assert!(tracker.apply_bytes(Some(art.clone()), t1).is_none());
+        // Still the same bytes once the retry window is over -> it is this track's cover
+        let t2 = t1 + THUMB_RETRY_WINDOW + Duration::from_millis(50);
+        assert!(tracker.should_read(false, false));
+        assert!(tracker.apply_bytes(Some(art), t2).is_some());
+        assert_ne!(tracker.current_id, 0);
+    }
+
+    #[test]
     fn thumbnail_tracker_rejects_stale_prev_track_art_and_accepts_event2() {
         let mut tracker = ThumbnailTracker::default();
         let t0 = Instant::now();
@@ -1953,17 +2226,15 @@ mod tests {
         let art_b = Arc::new(vec![2u8; 96]);
 
         // Track A loads its artwork cleanly
-        tracker.on_track_changed(t0, false);
+        tracker.on_track_changed(t0, None);
         assert!(tracker.apply_bytes(Some(art_a.clone()), t0).is_some());
         assert_eq!(tracker.current_id, 1);
 
         // Track B (different artist, e.g. "Về Đi Em" -> "Nắng Lên" or "Threads"):
         // Event 1 still carries Track A's stale bytes -> MUST be rejected (id stays 0!)
         let t1 = t0 + Duration::from_secs(10);
-        tracker.on_track_changed(
-            t1,
-            tracks_may_share_artwork("Trúc Nhân, Rhymastic", "Về Đi Em", "Vietsub Mỗi Ngày", ""),
-        );
+        assert!(!tracks_may_share_artwork("Trúc Nhân, Rhymastic", "Về Đi Em", "Vietsub Mỗi Ngày", ""));
+        tracker.on_track_changed(t1, None);
         assert_eq!(tracker.current_id, 0);
         assert!(tracker.apply_bytes(Some(art_a.clone()), t1).is_none());
         assert_eq!(tracker.current_id, 0);
@@ -1982,15 +2253,39 @@ mod tests {
         // Same-album Track C -> Track D shares identical album art: held during 2.2s race window,
         // then accepted cleanly once grace expires!
         let t4 = t1 + Duration::from_secs(20);
-        tracker.on_track_changed(
-            t4,
-            tracks_may_share_artwork("Artist", "Same Album", "Artist", "Same Album"),
-        );
+        assert!(tracks_may_share_artwork("Artist", "Same Album", "Artist", "Same Album"));
+        tracker.on_track_changed(t4, Some(THUMB_STALE_REJECT_WINDOW));
         assert!(tracker.apply_bytes(Some(art_b.clone()), t4).is_none());
         assert_eq!(tracker.current_id, 0);
         let t5 = t4 + THUMB_STALE_REJECT_WINDOW + Duration::from_millis(50);
         assert!(tracker.apply_bytes(Some(art_b), t5).is_some());
         assert_eq!(tracker.current_id, 3);
+    }
+
+    #[test]
+    fn social_web_media_gets_no_lyrics_but_songs_do() {
+        let m = |app: &str, title: &str, artist: &str, dur: f64, tab: &str| MediaInfo {
+            raw_app_id: app.into(),
+            title: title.into(),
+            artist: artist.into(),
+            duration_secs: dur,
+            browser_tab_hint: (!tab.is_empty()).then(|| crate::notifications::BrowserTabHint {
+                hwnd: 0,
+                tab_index: None,
+                tab_title: tab.into(),
+                video_id: None,
+            }),
+            ..Default::default()
+        };
+        assert!(is_lyricless_web_media(&m("Chrome", "Facebook", "", 0.0, "")));
+        assert!(is_lyricless_web_media(&m("Chrome", "(20+) Facebook", "www.facebook.com", 180.0, "")));
+        assert!(is_lyricless_web_media(&m("Chrome", "Reels | Facebook", "", 95.0, "")));
+        assert!(is_lyricless_web_media(&m("MSEdge", "Some post", "A Page", 200.0, "(2) Some post | Facebook")));
+        assert!(is_lyricless_web_media(&m("Chrome", "Some clip", "", 0.0, "")));
+        assert!(!is_lyricless_web_media(&m("Chrome", "Nàng Thơ", "Hoàng Dũng", 254.0, "Nàng Thơ - YouTube")));
+        assert!(!is_lyricless_web_media(&m("Chrome", "Nàng Thơ - Hoàng Dũng", "www.nhaccuatui.com", 254.0, "")));
+        assert!(!is_lyricless_web_media(&m("Chrome", "Generation X", "Band", 200.0, "")));
+        assert!(!is_lyricless_web_media(&m("Spotify.exe", "Facebook", "Wise Guys", 167.0, "")));
     }
 
     #[test]
@@ -2078,6 +2373,18 @@ mod tests {
         assert!(guard
             .extrapolated_position(t0 + Duration::from_secs(12))
             .is_none());
+    }
+
+    #[test]
+    fn manual_pin_ends_when_another_app_starts_playing() {
+        let v = |ids: &[&str]| ids.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // Spotify picked and paused, then Chrome starts: the island follows Chrome.
+        assert!(pin_is_over("Spotify.exe", &v(&["Chrome"]), &v(&[])));
+        // Chrome was already playing when the paused Spotify was picked: the pick stays.
+        assert!(!pin_is_over("Spotify.exe", &v(&["Chrome"]), &v(&["Chrome"])));
+        // The picked one plays: it stays.
+        assert!(!pin_is_over("Spotify.exe", &v(&["Spotify.exe", "Chrome"]), &v(&["Spotify.exe"])));
+        assert!(!pin_is_over("Spotify.exe", &v(&[]), &v(&["Spotify.exe"])));
     }
 
     #[test]

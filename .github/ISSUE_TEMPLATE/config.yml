@@ -1,5 +1,1 @@
 blank_issues_enabled: false
-contact_links:
-  - name: Releases & Changelog
-    url: https://github.com/AndrewQng/DynamicRust/releases
-    about: Download the latest release or check if your issue is already fixed.

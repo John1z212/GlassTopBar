@@ -32,58 +32,10 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Run Clippy (deny warnings)
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --all-targets --locked -- -D warnings
 
       - name: Run unit tests
-        run: cargo test
+        run: cargo test --locked
 
       - name: Verify release build
-        run: cargo build --release
-
-  check-linux:
-    name: Clippy, Test & Check (Linux x86_64)
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Setup Rust stable
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-
-      - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
-
-      - name: Run Clippy (deny warnings)
-        run: cargo clippy --all-targets -- -D warnings
-
-      - name: Run unit tests
-        run: cargo test
-
-      - name: Verify release build
-        run: cargo build --release
-
-  check-macos:
-    name: Clippy, Test & Check (macOS Universal)
-    runs-on: macos-15
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Setup Rust stable
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-
-      - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
-
-      - name: Run Clippy (deny warnings)
-        run: cargo clippy --all-targets -- -D warnings
-
-      - name: Run unit tests
-        run: cargo test
-
-      - name: Verify release build
-        run: cargo build --release
+        run: cargo build --release --locked

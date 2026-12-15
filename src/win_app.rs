@@ -5,18 +5,19 @@ use crate::lyrics::LyricsController;
 use crate::media::{MediaCommand, MediaController};
 use crate::notifications::{NotifWake, NotificationController};
 use crate::perf::{HighResTimer, PerfState};
-use crate::renderer::NativeRenderer;
+use crate::renderer::{BarSpec, NativeRenderer};
 use std::cell::RefCell;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use crate::system::SystemController;
+use crate::topbar;
 use crate::tray::{TrayIcon, CMD_OPEN_STUDIO, CMD_QUIT, CMD_TOGGLE_VISIBLE};
-use crate::ui::{SystemHudKind, UiEffect, UiState, BOTTOM_PAD, CANVAS_H, CANVAS_W};
+use crate::ui::{RectF, SystemHudKind, UiEffect, UiState, BOTTOM_PAD, CANVAS_H, CANVAS_W};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, GetLastError, BOOL, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT, POINT,
-    RECT, WPARAM,
+    RECT, WAIT_OBJECT_0, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
     DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWA_USE_HOSTBACKDROPBRUSH,
@@ -49,15 +50,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IsWindow, IsWindowVisible, KillTimer, LoadCursorW, LoadIconW, MsgWaitForMultipleObjectsEx,
     PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
     SetForegroundWindow, SetTimer, SetWindowDisplayAffinity, SetWindowLongW, SetWindowPos,
-    ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, EVENT_SYSTEM_FOREGROUND,
+    ShowWindow, ShowWindowAsync, TranslateMessage, CS_HREDRAW, CS_VREDRAW, EVENT_SYSTEM_FOREGROUND,
     EVENT_SYSTEM_MENUPOPUPEND, GWLP_HWNDPARENT, GWL_EXSTYLE, GW_HWNDPREV, HWND_TOPMOST, IDC_ARROW,
-    MSG, MWMO_INPUTAVAILABLE, PBT_APMPOWERSTATUSCHANGE, PM_REMOVE, QS_ALLINPUT, SM_CXSCREEN,
+    MSG, MWMO_INPUTAVAILABLE, PBT_APMPOWERSTATUSCHANGE, PBT_POWERSETTINGCHANGE, PM_REMOVE, QS_ALLINPUT, SM_CXSCREEN,
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSENDCHANGING,
-    SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_COMMAND,
+    SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR, WM_COMMAND,
     WM_DESTROY, WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES, WM_INPUT,
     WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER,
+    WM_MBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_POWERBROADCAST, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER,
     WM_WINDOWPOSCHANGED, WNDCLASSEXW, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
     WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
@@ -74,6 +75,12 @@ const WM_APP_LYRICS: u32 = WM_APP + 8;
 const WM_APP_REVEAL: u32 = WM_APP + 9;
 const WM_APP_TRAY_MENU: u32 = WM_APP + 10;
 const WM_APP_FOREGROUND_CHECK: u32 = WM_APP + 11;
+const WM_APP_WIDGETS: u32 = WM_APP + 12;
+const WM_APP_SHELL: u32 = WM_APP + 13;
+const WM_APP_MEDIA_ICON: u32 = WM_APP + 14;
+/// Icon fetched for a playing app, on its way to the UI: what it was looked up for, its PNG.
+type FetchedIcon = ((String, i32), Option<std::sync::Arc<Vec<u8>>>);
+static MEDIA_ICON_READY: std::sync::Mutex<Option<FetchedIcon>> = std::sync::Mutex::new(None);
 const WM_CONTEXTMENU: u32 = 0x007B;
 
 const SINGLE_INSTANCE_MUTEX_NAME: PCWSTR = w!("Local\\Rustamic_DynamicRust_SingleInstance_v1");
@@ -183,6 +190,10 @@ const TIMER_FALLBACK_HIT_ID: usize = 6;
 const TIMER_RAM_TRIM_ID: usize = 7;
 const TIMER_TOPMOST_BURST_ID: usize = 8;
 const TIMER_BRIGHTNESS_ID: usize = 9;
+/// One-shot: re-read the keyboard layout after asking the window in front to switch.
+const TIMER_KBD_ID: usize = 10;
+/// `HSHELL_LANGUAGE` from the shell hook: the keyboard language changed / a layout was added.
+const HSHELL_LANGUAGE: usize = 8;
 const DBT_DEVICEARRIVAL: usize = 0x8000;
 const DBT_DEVICEREMOVECOMPLETE: usize = 0x8004;
 
@@ -197,7 +208,8 @@ fn is_taskbar_class(class_name: &str) -> bool {
 fn find_taskbar_for_window(hwnd: HWND) -> Option<HWND> {
     unsafe {
         let target_mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-        if let Ok(primary) = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) {
+        // Explorer's taskbar (not this app's tray host, which also has the class name).
+        if let Some(primary) = crate::shell_win::real_taskbar() {
             if !primary.is_invalid()
                 && MonitorFromWindow(primary, MONITOR_DEFAULTTONEAREST) == target_mon
             {
@@ -362,19 +374,28 @@ struct DragState {
 struct AppContext {
     hwnd: HWND,
     dpi: f32,
+    /// The window's full rect (it may be cut down to the Top Bar strip: `fit_window_height`).
     win_rect: RECT,
+    /// The pointer is on or just below the Top Bar (the window is kept at full height).
+    cursor_near_bar: bool,
+    /// Since when the window could be cut down to the Top Bar strip.
+    bar_only_since: Option<Instant>,
     ui: UiState,
     perf: PerfState,
     media_ctrl: MediaController,
     lyrics_ctrl: LyricsController,
     notif_ctrl: NotificationController,
     sys_ctrl: SystemController,
+    widgets_ctrl: crate::widgets_win::WidgetsController,
+    shell_ctrl: crate::shell_win::ShellCtrl,
     volume_latest: Arc<Mutex<VolumeState>>,
     audio_devices_latest: Arc<Mutex<Vec<AudioDevice>>>,
     spectrum: AudioSpectrum,
     caps_lock_on: bool,
     num_lock_on: bool,
     ctrl_held: bool,
+    /// The cursor is over an empty part of the Top Bar (no pill, island or popup).
+    on_bare_bar: bool,
     has_laptop_lcd: bool,
     last_brightness: Option<u8>,
     brightness_timer_on: bool,
@@ -385,8 +406,13 @@ struct AppContext {
     last_capsule_click: Option<(Instant, POINT, bool)>,
     click_through: bool,
     cursor_in_halo: bool,
+    /// Cursor is over the Island capsule itself (not the Top Bar notification chip).
+    island_hover: bool,
     last_cursor_pt: Option<(i32, i32)>,
     last_hit_check: Instant,
+    /// A pointer move came too soon after the last hit-test: look again at this time, or the
+    /// place where the pointer stopped would go unnoticed until the watchdog timer.
+    hit_check_at: Option<Instant>,
     last_raw_input_at: Instant,
     hover_guard_ms: u32,
     studio_timer_on: bool,
@@ -395,8 +421,12 @@ struct AppContext {
     last_topmost_bump: Instant,
     taskbar_owner: HWND,
     wm_taskbar_created: u32,
+    /// Shell hook message (`HSHELL_*` notifications), 0 when the hook isn't registered.
+    wm_shellhook: u32,
     fullscreen_timer_on: bool,
     clock_timer_on: bool,
+    /// Clock timer ticks every second (Top Bar time pill shows seconds) instead of every minute.
+    clock_timer_fast: bool,
     pending_gpu_trim: bool,
     pending_manual_trim: bool,
     idle_trimmed: bool,
@@ -478,6 +508,13 @@ fn get_monitor_info_for_point(pt: POINT, fallback_dpi: f32) -> (RECT, RECT, f32)
 }
 
 fn refresh_monitor_hz(ctx: &mut AppContext) {
+    let hmon = unsafe { MonitorFromWindow(ctx.hwnd, MONITOR_DEFAULTTONEAREST) };
+    let (mon, _, dpi) = get_monitor_info_from_handle(hmon, ctx.dpi);
+    let info = (mon.right - mon.left, mon.bottom - mon.top, (dpi / 96.0 * 100.0).round() as u32);
+    if info != ctx.ui.display_info {
+        ctx.ui.display_info = info;
+        ctx.ui.dirty = true;
+    }
     let hz = perf::detect_monitor_refresh_hz_for_window(ctx.hwnd);
     if hz != ctx.perf.detected_refresh_hz {
         ctx.perf.detected_refresh_hz = hz;
@@ -497,6 +534,22 @@ fn ms_until_next_minute() -> u32 {
     }
 }
 
+/// Top Bar time pill: wake right after the next second boundary.
+fn ms_until_next_second() -> u32 {
+    unsafe {
+        let st = GetLocalTime();
+        (1000u32.saturating_sub(st.wMilliseconds as u32) + 15).clamp(50, 1_100)
+    }
+}
+
+fn clock_tick_ms(fast: bool) -> u32 {
+    if fast {
+        ms_until_next_second()
+    } else {
+        ms_until_next_minute()
+    }
+}
+
 fn sync_timers(ctx: &mut AppContext) {
     sync_taskbar_owner(ctx);
     let want_sys = ctx.ui.wants_live_sys_stats();
@@ -507,10 +560,14 @@ fn sync_timers(ctx: &mut AppContext) {
     }
     unsafe {
         // 1. Minute-aligned clock timer (only active when show_clock is enabled!)
-        if ctx.ui.config.show_clock {
-            if !ctx.clock_timer_on {
-                let _ = SetTimer(ctx.hwnd, TIMER_CLOCK_ID, ms_until_next_minute(), None);
+        // (Top Bar: also for the date pill; every second when the time pill shows seconds.)
+        let fast =
+            ctx.ui.bar_mode && ctx.ui.config.show_clock && ctx.ui.config.clock_seconds;
+        if ctx.ui.config.show_clock || ctx.ui.bar_mode {
+            if !ctx.clock_timer_on || ctx.clock_timer_fast != fast {
+                let _ = SetTimer(ctx.hwnd, TIMER_CLOCK_ID, clock_tick_ms(fast), None);
                 ctx.clock_timer_on = true;
+                ctx.clock_timer_fast = fast;
             }
         } else if ctx.clock_timer_on {
             let _ = KillTimer(ctx.hwnd, TIMER_CLOCK_ID);
@@ -636,11 +693,7 @@ fn position_window(hwnd: HWND, cfg: &AppConfig, fallback_dpi: f32) -> (u32, u32,
     let pad_top_px = (12.0 * scale).round() as i32;
     let bottom_anchor_px = ((CANVAS_H - BOTTOM_PAD) * scale).round() as i32;
 
-    let top_y_px = if cfg.island_shape == "notch" {
-        mon.top
-    } else {
-        mon.top + (10.0 * scale).round() as i32 - pad_top_px
-    };
+    let top_y_px = mon.top + (10.0 * scale).round() as i32 - pad_top_px;
 
     let (final_x, final_y, expand_up, anchor_align) = match cfg.dock_position.as_str() {
         "taskbar-left" => {
@@ -688,7 +741,29 @@ fn position_window(hwnd: HWND, cfg: &AppConfig, fallback_dpi: f32) -> (u32, u32,
         _ => (mon.left + (mon_w - phys_w) / 2, top_y_px, false, 1u8),
     };
 
-    let (final_x, final_y) = clamp_window_to_monitor(final_x, final_y, phys_w, phys_h, mon);
+    let (mut final_x, mut final_y) =
+        clamp_window_to_monitor(final_x, final_y, phys_w, phys_h, mon);
+    let mut phys_w = phys_w;
+    // Top Bar: the Island window stretches to the monitor width and reserves the top strip as an
+    // AppBar. The Island UI itself is unchanged: it is only shifted to stay centered, and lifted
+    // slightly so the collapsed pill sits vertically centered inside the bar bubble.
+    if let Some(off_dip) = topbar::island_canvas_offset_dip(cfg) {
+        let granted_top = topbar::reserve(hwnd, mon, scale);
+        let island_w = phys_w;
+        phys_w = mon_w;
+        final_x = mon.left;
+        final_y = granted_top + (off_dip * scale).round() as i32;
+        let canvas_w_dip = mon_w as f32 / scale;
+        topbar::set_layout(Some(topbar::Layout {
+            offset_x: ((mon_w - island_w) / 2) as f32 / scale,
+            bar_x: topbar::MARGIN_X,
+            bar_y: topbar::MARGIN_TOP - off_dip,
+            bar_w: canvas_w_dip - topbar::MARGIN_X * 2.0,
+            bar_h: topbar::BAR_H,
+        }));
+    } else {
+        topbar::release();
+    }
 
     unsafe {
         let _ = SetWindowPos(
@@ -754,7 +829,6 @@ fn finalize_drag_drop(ctx: &mut AppContext) {
             mon_w_dip,
             mon_h_dip,
             work_bottom_dip,
-            ctx.ui.config.island_shape == "notch",
             24.0,
         );
         if let Some(preset) = snap.preset {
@@ -837,6 +911,58 @@ fn finalize_drag_drop(ctx: &mut AppContext) {
     sync_timers(ctx);
 }
 
+/// How far below the Top Bar the pointer counts as near it (DIPs).
+const NEAR_BAR_DIP: f32 = 64.0;
+
+/// Top Bar: while nothing reaches below the bar (no popup, calendar, grown Island or banner) and
+/// the pointer is not near it, the window is cut down to the bar's strip, so Windows composes
+/// and blurs only that strip whenever what is behind changes (a window maximizing, a video). It
+/// gets its full height back as soon as the pointer comes near the bar (popups open only after
+/// the hover delay, so the window is already full when they animate) or a frame draws below the
+/// bar, and is cut down a moment after neither is the case. The swap chain keeps its full size.
+/// Returns how long until the window is due to be cut down.
+fn fit_window_height(ctx: &mut AppContext, now: Instant) -> Option<u64> {
+    const PAD_DIP: f32 = 24.0;
+    const SHRINK_AFTER: std::time::Duration = std::time::Duration::from_millis(400);
+    let full_h = ctx.win_rect.bottom - ctx.win_rect.top;
+    let scale = (ctx.dpi / 96.0).max(1.0);
+    let bar_only = topbar::layout()
+        .filter(|_| ctx.visible && !ctx.hidden_by_fullscreen && !ctx.ui.expand_up)
+        .filter(|_| !ctx.cursor_near_bar && !ctx.drag.armed && !ctx.drag.active)
+        .map(|l| l.bar_y + l.bar_h + PAD_DIP)
+        .filter(|&strip| ctx.ui.content_bottom <= strip);
+    let (want_h, left) = match bar_only {
+        Some(strip) => {
+            let since = *ctx.bar_only_since.get_or_insert(now);
+            let left = SHRINK_AFTER.saturating_sub(now.duration_since(since));
+            if left.is_zero() {
+                (((strip * scale).ceil() as i32).min(full_h), None)
+            } else {
+                (full_h, Some(left.as_micros() as u64))
+            }
+        }
+        None => {
+            ctx.bar_only_since = None;
+            (full_h, None)
+        }
+    };
+    let mut rc = RECT::default();
+    unsafe {
+        if GetWindowRect(ctx.hwnd, &mut rc).is_ok() && rc.bottom - rc.top != want_h {
+            let _ = SetWindowPos(
+                ctx.hwnd,
+                None,
+                0,
+                0,
+                ctx.win_rect.right - ctx.win_rect.left,
+                want_h,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+            );
+        }
+    }
+    left
+}
+
 fn set_click_through(hwnd: HWND, ignore: bool) {
     unsafe {
         let ex = GetWindowLongW(hwnd, GWL_EXSTYLE);
@@ -907,11 +1033,14 @@ fn evaluate_hover_from_cursor(ctx: &mut AppContext, force: bool) -> bool {
         } else {
             20_000 // Cap high-polling 4000Hz gaming mice to <=50 checks/sec when far from Island
         };
-        if (now.duration_since(ctx.last_hit_check).as_micros() as u64) < min_us {
+        let next = ctx.last_hit_check + std::time::Duration::from_micros(min_us);
+        if now < next {
+            ctx.hit_check_at = Some(next);
             return false;
         }
     }
     ctx.last_hit_check = now;
+    ctx.hit_check_at = None;
 
     let mut pt = POINT::default();
     if unsafe { GetCursorPos(&mut pt).is_err() } {
@@ -938,10 +1067,19 @@ fn evaluate_hover_from_cursor(ctx: &mut AppContext, force: bool) -> bool {
         ensure_above_taskbar(ctx.hwnd, false);
     }
 
+    let lx = (pt.x - wr.left) as f64 / scale - topbar::island_dx() as f64;
+    let ly = (pt.y - wr.top) as f64 / scale;
+    // On or just below the Top Bar: give the window its full height now, before any popup
+    // there can open (they wait for the hover delay), so it never resizes under an animation.
+    let near = topbar::layout().is_some_and(|l| {
+        pt.x >= wr.left && pt.x < wr.right && ly < (l.bar_y + l.bar_h + NEAR_BAR_DIP) as f64
+    });
+    if near != ctx.cursor_near_bar {
+        ctx.cursor_near_bar = near;
+        fit_window_height(ctx, now);
+    }
     let inside = if in_halo {
         let cap = ctx.ui.hover_hit_rect();
-        let lx = (pt.x - wr.left) as f64 / scale;
-        let ly = (pt.y - wr.top) as f64 / scale;
         let pad = 2.0;
         lx >= (cap.x as f64 - pad)
             && lx <= ((cap.x + cap.w) as f64 + pad)
@@ -950,25 +1088,56 @@ fn evaluate_hover_from_cursor(ctx: &mut AppContext, force: bool) -> bool {
     } else {
         false
     };
+    // Top Bar notification chip (right end of the bar)
+    let inside_chip = ctx
+        .ui
+        .notif_chip_hit_rect()
+        .is_some_and(|c| c.contains(lx as f32, ly as f32));
+    ctx.ui.set_notif_chip_hover(inside_chip);
+    // Top Bar date pill / calendar popup
+    let inside_cal = ctx.ui.calendar_hit(lx as f32, ly as f32);
+    ctx.ui.set_calendar_hover(inside_cal);
+    // Top Bar RAM / CPU pills (click = Task Manager)
+    let inside_sys = ctx.ui.bar_sys_hit(lx as f32, ly as f32);
+    // Top Bar widget pills (Recycle Bin, Bluetooth, Wi-Fi, System Monitor) and their popup
+    let inside_pop = ctx.ui.update_bar_pop_hover(lx as f32, ly as f32);
 
     let ctrl_now = unsafe { GetAsyncKeyState(VK_CONTROL.0 as i32) } < 0;
     ctx.ctrl_held = ctrl_now;
-    let pass_through =
-        ctx.ui.config.ctrl_click_through && ctrl_now && inside && !ctx.ui.show_studio();
+    // The bar takes the mouse over its whole length, down to where windows start: a click on an
+    // empty part must not reach what lies behind (another bar there acted on it).
+    let on_bar = topbar::layout().is_some_and(|l| {
+        pt.x >= wr.left
+            && pt.x < wr.right
+            && pt.y >= wr.top
+            && ly < (l.bar_y + l.bar_h + topbar::MARGIN_BOTTOM) as f64
+    });
+    ctx.on_bare_bar = on_bar && !(inside || inside_chip || inside_cal || inside_sys || inside_pop);
+    let pass_through = ctx.ui.config.ctrl_click_through
+        && ctrl_now
+        && (inside || on_bar)
+        && !ctx.ui.show_studio();
     if ctx.ui.ctrl_passthrough != pass_through {
         ctx.ui.ctrl_passthrough = pass_through;
         ctx.ui.dirty = true;
     }
 
-    let should_ignore = !inside || pass_through;
+    let should_ignore =
+        !(on_bar || inside || inside_chip || inside_cal || inside_sys || inside_pop) || pass_through;
     if ctx.click_through != should_ignore {
         set_click_through(ctx.hwnd, should_ignore);
         ctx.click_through = should_ignore;
-        if inside && !pass_through {
+        if !should_ignore {
             // Reinforce TOPMOST when entering Island so borderless games never steal hover/clicks,
             // while avoiding unnecessary Z-order nudges when already above our Taskbar owner.
             let has_owner = !ctx.taskbar_owner.is_invalid();
             ensure_above_taskbar(ctx.hwnd, !has_owner);
+        }
+    }
+    let island_hover = inside && !pass_through;
+    if ctx.island_hover != island_hover {
+        ctx.island_hover = island_hover;
+        if island_hover {
             ctx.ui.on_hover_enter();
         } else {
             ctx.ui.on_hover_leave();
@@ -1035,10 +1204,34 @@ unsafe extern "system" fn win_event_proc(
     }
 }
 
+/// Fetches the icon of the app playing, once per app (and monitor DPI).
+fn request_media_icon(ctx: &mut AppContext, hwnd: HWND, info: &crate::media::MediaInfo) {
+    // The shell's icons have a see-through margin that is cut off: ask for a little more.
+    let px = (crate::ui::MEDIA_ICON * 1.25 * ctx.dpi / 96.0).ceil() as i32;
+    let cur = &ctx.ui.media_icon_for;
+    if info.raw_app_id.is_empty() || (cur.0 == info.raw_app_id && cur.1 == px) {
+        return;
+    }
+    let key = (info.raw_app_id.clone(), px);
+    ctx.ui.media_icon_for = key.clone();
+    ctx.ui.media_icon = None;
+    ctx.ui.media_icon_png = None;
+    let h = hwnd.0 as isize;
+    crate::notifications::fetch_media_app_icon(key.0.clone(), info.app_name.clone(), px, move |png| {
+        if let Ok(mut m) = MEDIA_ICON_READY.lock() {
+            *m = Some((key, png));
+        }
+        unsafe {
+            let _ = PostMessageW(HWND(h as *mut _), WM_APP_MEDIA_ICON, WPARAM(0), LPARAM(0));
+        }
+    });
+}
+
 fn sync_lyrics_request(ctx: &mut AppContext) {
     if ctx.ui.config.show_lyrics
         && ctx.ui.media.has_session
         && !ctx.ui.media.title.trim().is_empty()
+        && !media::is_lyricless_web_media(&ctx.ui.media)
     {
         let tab_title = ctx
             .ui
@@ -1072,6 +1265,11 @@ fn sync_lyrics_request(ctx: &mut AppContext) {
     }
 }
 
+/// Session ids of the media apps the user hid from the island.
+fn hidden_media_ids(cfg: &config::AppConfig) -> Vec<String> {
+    cfg.media_hidden.iter().map(|h| h.id.clone()).collect()
+}
+
 fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
     for eff in effects {
         match eff {
@@ -1079,6 +1277,7 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
                 let _ = config::save_config(&ctx.ui.config);
                 ctx.perf.update_from_config(&ctx.ui.config);
                 ctx.ui.hardware = ctx.perf.profile(&ctx.ui.config);
+                refresh_kbd(ctx, false);
                 let prev_sys = ctx
                     .sys_ctrl
                     .active_flag
@@ -1098,8 +1297,13 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
                 if prev_notif != ctx.ui.config.show_notifications {
                     let _ = ctx.notif_ctrl.wake_tx.send(NotifWake::ConfigChanged);
                 }
+                ctx.shell_ctrl
+                    .set_banner_guard(ctx.ui.config.show_notifications);
                 ctx.media_ctrl
                     .set_web_browsing_mode(ctx.ui.config.web_browsing_mode);
+                ctx.media_ctrl.set_find_covers(ctx.ui.config.find_covers);
+                ctx.media_ctrl
+                    .set_hidden_apps(hidden_media_ids(&ctx.ui.config));
                 if (ctx.ui.config.show_sys_stats && !prev_sys)
                     || (ctx.ui.config.show_battery && !prev_bat)
                     || (ctx.ui.config.show_privacy_dots && !prev_priv)
@@ -1153,12 +1357,58 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
                     ctx.ui.volume = next;
                 }
             }
+            UiEffect::RefreshMic => {
+                let next = audio::get_mic_volume().ok();
+                if ctx.ui.mic != next {
+                    ctx.ui.mic = next;
+                    ctx.ui.dirty = true;
+                }
+            }
+            UiEffect::SetMicVolume(lvl) => {
+                if let Ok(next) = audio::set_mic_volume(lvl) {
+                    ctx.ui.mic = Some(next);
+                }
+            }
+            UiEffect::ToggleMicMute => {
+                if let Ok(next) = audio::toggle_mic_mute() {
+                    ctx.ui.mic = Some(next);
+                    ctx.ui.dirty = true;
+                }
+            }
+            UiEffect::LockWorkstation => {
+                #[link(name = "user32")]
+                extern "system" {
+                    fn LockWorkStation() -> i32;
+                }
+                unsafe {
+                    LockWorkStation();
+                }
+            }
+            UiEffect::Power(restart) => system::power_off(restart),
             UiEffect::RefreshAudioDevices => {
                 let devs = audio::list_output_devices();
                 if let Ok(mut g) = ctx.audio_devices_latest.lock() {
                     *g = devs.clone();
                 }
                 ctx.ui.audio_devices = devs;
+                ctx.ui.audio_inputs = audio::list_input_devices();
+            }
+            UiEffect::SetAudioInputDevice(id) => {
+                let hwnd_raw = ctx.hwnd.0 as isize;
+                let _ = std::thread::Builder::new()
+                    .name("audio-in-switch".to_string())
+                    .stack_size(256 * 1024)
+                    .spawn(move || {
+                        let _ = audio::set_default_input_device(&id);
+                        unsafe {
+                            let _ = PostMessageW(
+                                HWND(hwnd_raw as *mut _),
+                                WM_APP_AUDIO_DEVICES,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                    });
             }
             UiEffect::SetAudioOutputDevice(id) => {
                 let hwnd_raw = ctx.hwnd.0 as isize;
@@ -1194,19 +1444,60 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
                         }
                     });
             }
+            UiEffect::OpenRecycleBin => crate::widgets_win::open_recycle_bin(),
+            UiEffect::EmptyRecycleBin => ctx.widgets_ctrl.empty_recycle_bin(),
+            UiEffect::WifiRescan => ctx.widgets_ctrl.rescan_wifi(),
+            UiEffect::SetBluetooth(on) => ctx.widgets_ctrl.set_bluetooth(on),
+            UiEffect::OpenSettings(uri) => crate::widgets_win::open_settings(uri),
+            UiEffect::EndApp(pids) => {
+                crate::widgets_win::end_app(&pids);
+                ctx.widgets_ctrl.refresh();
+            }
+            UiEffect::WidgetWant(w) => {
+                // The keyboard popup is read here; the worker has nothing to keep fresh for it.
+                if w == crate::widgets::WANT_KBD {
+                    refresh_kbd(ctx, true);
+                    ctx.widgets_ctrl.set_want(crate::widgets::WANT_NONE);
+                } else {
+                    ctx.widgets_ctrl.set_want(w);
+                }
+            }
+            UiEffect::SetKbdLayout(id) => {
+                crate::kbd_win::activate(id);
+                unsafe {
+                    let _ = SetTimer(ctx.hwnd, TIMER_KBD_ID, 150, None);
+                }
+            }
+            UiEffect::WifiCmd(c) => ctx.widgets_ctrl.wifi_cmd(c),
+            UiEffect::CopyLook(code) => {
+                if crate::clipboard_win::set_text(ctx.hwnd, &code) {
+                    ctx.ui.look_copied();
+                }
+            }
+            UiEffect::PasteLook => {
+                let text = crate::clipboard_win::get_text(ctx.hwnd);
+                let eff = ctx.ui.paste_look(text.as_deref());
+                apply_effects(ctx, eff);
+            }
+            UiEffect::TrayClick(key, click) => {
+                let mut pt = POINT::default();
+                let _ = unsafe { GetCursorPos(&mut pt) };
+                ctx.shell_ctrl.tray_click(key, click, (pt.x, pt.y));
+            }
             UiEffect::ApplyGhostMode(on) => {
                 apply_ghost_mode(ctx.hwnd, on);
             }
             UiEffect::ApplyStartWithWindows(on) => {
-                let _ = system::set_start_with_windows(on);
-                ctx.ui.config.start_with_windows = system::is_start_with_windows();
+                // schtasks takes ~0.1-0.2s: keep the click smooth and register in the background.
+                std::thread::spawn(move || {
+                    let _ = system::set_start_with_windows(on);
+                });
+                let (path, host) = if on { autostart_identity() } else { Default::default() };
+                ctx.ui.config.start_with_windows = on;
+                ctx.ui.config.autostart_path = path;
+                ctx.ui.config.autostart_host = host;
             }
-            UiEffect::ActivateNotification {
-                target_hwnd,
-                app_match_hint,
-            } => {
-                notifications::activate_notification_target(target_hwnd, &app_match_hint);
-            }
+            UiEffect::ActivateNotification(n) => notifications::activate_notification_target(*n),
             UiEffect::ActivateMediaSource => {
                 if ctx.ui.media.has_session {
                     notifications::activate_media_target(
@@ -1230,10 +1521,18 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
                 ctx.pending_gpu_trim = true;
                 ctx.pending_manual_trim = ctx.ui.expanded;
             }
+            UiEffect::TrimRamNow => {
+                ctx.pending_gpu_trim = true;
+                ctx.pending_manual_trim = true;
+            }
             UiEffect::ResetConfig => {
                 let mut def = AppConfig::default();
-                let _ = system::set_start_with_windows(false);
+                std::thread::spawn(|| {
+                    let _ = system::set_start_with_windows(false);
+                });
                 def.start_with_windows = false;
+                // The looks the user saved are theirs, like the reminders.
+                def.looks = std::mem::take(&mut ctx.ui.config.looks);
                 let _ = config::save_config(&def);
                 ctx.ui.config = def;
                 apply_ghost_mode(ctx.hwnd, false);
@@ -1250,6 +1549,8 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
                     .enabled_flag
                     .store(ctx.ui.config.show_notifications, Ordering::Relaxed);
                 let _ = ctx.notif_ctrl.wake_tx.send(NotifWake::ConfigChanged);
+                ctx.shell_ctrl
+                    .set_banner_guard(ctx.ui.config.show_notifications);
                 ctx.sys_ctrl.trigger_refresh();
                 ctx.perf.update_from_config(&ctx.ui.config);
                 ctx.ui.hardware = ctx.perf.profile(&ctx.ui.config);
@@ -1269,7 +1570,8 @@ fn mouse_xy(lparam: LPARAM, dpi: f32) -> (f32, f32) {
     let x_px = (lparam.0 & 0xFFFF) as i16 as f32;
     let y_px = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
     let scale = (dpi / 96.0).max(1.0);
-    (x_px / scale, y_px / scale)
+    // Window px -> Island DIPs (Top Bar mode shifts the unchanged Island UI to the middle).
+    (x_px / scale - topbar::island_dx(), y_px / scale)
 }
 
 unsafe extern "system" fn wnd_proc(
@@ -1352,6 +1654,7 @@ unsafe extern "system" fn wnd_proc(
                         let dy = pt.y - ctx.drag.start_cursor.y;
                         if !ctx.drag.active
                             && !ctx.ui.config.lock_position
+                            && !topbar::is_active(&ctx.ui.config)
                             && (dx.abs() + dy.abs() > 5)
                         {
                             ctx.drag.active = true;
@@ -1391,7 +1694,6 @@ unsafe extern "system" fn wnd_proc(
                                     mon_w_dip,
                                     mon_h_dip,
                                     work_b_dip,
-                                    ctx.ui.config.island_shape == "notch",
                                     24.0,
                                 );
                                 nx = mon.left
@@ -1437,7 +1739,12 @@ unsafe extern "system" fn wnd_proc(
                     let mut pt = POINT::default();
                     let mut rc = RECT::default();
                     if GetCursorPos(&mut pt).is_ok() && GetWindowRect(ctx.hwnd, &mut rc).is_ok() {
-                        ctx.win_rect = rc;
+                        // Keep the full height when the window is cut down to the Top Bar.
+                        let full_h = ctx.win_rect.bottom - ctx.win_rect.top;
+                        ctx.win_rect = RECT {
+                            bottom: rc.top + full_h,
+                            ..rc
+                        };
                         ctx.drag = DragState {
                             armed: true,
                             active: false,
@@ -1451,12 +1758,21 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_LBUTTONUP => {
+            // Taken first: letting go of the capture clears it (WM_CAPTURECHANGED), and the click
+            // below would be lost.
+            let drag = with_ctx(|ctx| std::mem::take(&mut ctx.drag)).unwrap_or_default();
             let _ = ReleaseCapture();
             with_ctx(|ctx| {
-                if ctx.drag.armed {
-                    let was_dragging = ctx.drag.active;
-                    ctx.drag = DragState::default();
-                    if was_dragging {
+                let (x, y) = mouse_xy(lparam, ctx.dpi);
+                let eff = ctx.ui.on_tray_release(x, y, false);
+                if !eff.is_empty() {
+                    apply_effects(ctx, eff);
+                    sync_timers(ctx);
+                }
+            });
+            with_ctx(|ctx| {
+                if drag.armed {
+                    if drag.active {
                         ctx.last_capsule_click = None;
                         finalize_drag_drop(ctx);
                     } else {
@@ -1510,18 +1826,63 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_MBUTTONDOWN => {
             with_ctx(|ctx| {
-                ctx.media_ctrl.send(MediaCommand::TogglePlay);
+                if !ctx.on_bare_bar {
+                    ctx.media_ctrl.send(MediaCommand::TogglePlay);
+                }
             });
             LRESULT(0)
         }
         WM_MOUSEWHEEL => {
             let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as i32;
             with_ctx(|ctx| {
+                if ctx.on_bare_bar {
+                    return;
+                }
                 let eff = ctx.ui.on_wheel(delta);
                 apply_effects(ctx, eff);
                 sync_timers(ctx);
             });
             LRESULT(0)
+        }
+        WM_MOUSEHWHEEL => {
+            let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            with_ctx(|ctx| {
+                let eff = ctx.ui.on_hwheel(delta);
+                apply_effects(ctx, eff);
+                sync_timers(ctx);
+            });
+            LRESULT(0)
+        }
+        WM_RBUTTONDOWN => {
+            with_ctx(|ctx| {
+                let (x, y) = mouse_xy(lparam, ctx.dpi);
+                let eff = ctx.ui.on_right_click(x, y);
+                apply_effects(ctx, eff);
+                sync_timers(ctx);
+            });
+            LRESULT(0)
+        }
+        WM_RBUTTONUP => {
+            with_ctx(|ctx| {
+                let (x, y) = mouse_xy(lparam, ctx.dpi);
+                let eff = ctx.ui.on_tray_release(x, y, true);
+                apply_effects(ctx, eff);
+                sync_timers(ctx);
+            });
+            LRESULT(0)
+        }
+        WM_ACTIVATE => {
+            // Lost keyboard focus (another app clicked): leave the reminder input
+            if wparam.0 & 0xFFFF == 0 {
+                with_ctx(|ctx| {
+                    let eff = ctx.ui.on_deactivated();
+                    if !eff.is_empty() {
+                        apply_effects(ctx, eff);
+                        sync_timers(ctx);
+                    }
+                });
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_CHAR => {
             if let Some(ch) = char::from_u32(wparam.0 as u32) {
@@ -1545,8 +1906,19 @@ unsafe extern "system" fn wnd_proc(
                         ctx.ui.art = None;
                         ctx.ui.art_id = 0;
                     }
+                    request_media_icon(ctx, hwnd, &info);
                     ctx.ui.on_media_update(info);
                     sync_lyrics_request(ctx);
+                }
+            });
+            LRESULT(0)
+        }
+        WM_APP_MEDIA_ICON => {
+            with_ctx(|ctx| {
+                let ready = MEDIA_ICON_READY.lock().ok().and_then(|mut m| m.take());
+                if let Some((_, png)) = ready.filter(|(key, _)| *key == ctx.ui.media_icon_for) {
+                    ctx.ui.media_icon_png = png;
+                    ctx.ui.dirty = true;
                 }
             });
             LRESULT(0)
@@ -1603,6 +1975,9 @@ unsafe extern "system" fn wnd_proc(
                     }
                     ctx.prev_bt_names = next_bt;
                     ctx.ui.audio_devices = new_devs;
+                    // Microphones too (default mic may have changed) + the mic row level
+                    ctx.ui.audio_inputs = audio::list_input_devices();
+                    ctx.ui.mic = audio::get_mic_volume().ok();
                     ctx.ui.dirty = true;
                 }
             });
@@ -1626,26 +2001,81 @@ unsafe extern "system" fn wnd_proc(
             with_ctx(|ctx| {
                 if let Ok(s) = ctx.sys_ctrl.latest.lock() {
                     ctx.ui.stats = s.clone();
+                    ctx.ui.push_stats_history();
+                    ctx.widgets_ctrl
+                        .set_gpu_pill(ctx.ui.bar_mode && ctx.ui.config.show_sys_stats);
                     ctx.ui.hardware.app_ram_mb = perf::read_app_ram_mb();
-                    ctx.ui.dirty = true;
+                    ctx.ui.stats_changed();
+                }
+            });
+            LRESULT(0)
+        }
+        WM_APP_SHELL => {
+            with_ctx(|ctx| {
+                let changed = ctx.shell_ctrl.take_changes();
+                if changed & crate::shell_win::CHANGED_ACTIVE != 0 {
+                    ctx.ui.set_active_window(ctx.shell_ctrl.active());
+                    refresh_kbd(ctx, false);
+                }
+                if changed & crate::shell_win::CHANGED_TRAY != 0 {
+                    ctx.ui.set_tray_items(ctx.shell_ctrl.tray_items());
+                }
+                if changed & crate::shell_win::CHANGED_MENU_DONE != 0 {
+                    ctx.ui.tray_menu_done();
+                }
+                if changed & crate::shell_win::CHANGED_ZALO != 0 {
+                    if let Some((mut b, popup)) = ctx.shell_ctrl.take_zalo() {
+                        b.body = i18n::tr(i18n::Lang::from_code(&ctx.ui.config.language))
+                            .new_message
+                            .to_string();
+                        if ctx.ui.config.show_notifications {
+                            ctx.ui.on_notification(b);
+                            // Shown here, so Zalo's own popup goes (it stays when the island is hidden).
+                            if ctx.visible && !ctx.hidden_by_fullscreen {
+                                unsafe {
+                                    let _ = ShowWindowAsync(HWND(popup as *mut _), SW_HIDE);
+                                }
+                            }
+                        }
+                    }
+                }
+                sync_timers(ctx);
+            });
+            LRESULT(0)
+        }
+        WM_APP_WIDGETS => {
+            with_ctx(|ctx| {
+                let data = ctx.widgets_ctrl.latest.lock().ok().map(|d| d.clone());
+                if let Some(d) = data {
+                    ctx.ui.on_bar_data(d);
+                    sync_timers(ctx);
                 }
             });
             LRESULT(0)
         }
         WM_POWERBROADCAST => {
-            if wparam.0 == PBT_APMPOWERSTATUSCHANGE as usize {
+            let saver_changed = wparam.0 == PBT_POWERSETTINGCHANGE as usize
+                && system::note_power_setting(lparam.0 as *const _);
+            if saver_changed || wparam.0 == PBT_APMPOWERSTATUSCHANGE as usize {
                 with_ctx(|ctx| {
                     if ctx.ui.config.show_battery {
-                        let (has_battery, battery_percent, is_charging) = system::read_power();
+                        let (has_battery, battery_percent, is_charging, battery_held, energy_saver) =
+                            system::read_power();
                         if ctx.ui.stats.has_battery != has_battery
                             || ctx.ui.stats.battery_percent != battery_percent
                             || ctx.ui.stats.is_charging != is_charging
+                            || ctx.ui.stats.battery_held != battery_held
+                            || ctx.ui.stats.energy_saver != energy_saver
                         {
                             ctx.ui.stats.has_battery = has_battery;
                             ctx.ui.stats.battery_percent = battery_percent;
                             ctx.ui.stats.is_charging = is_charging;
-                            ctx.ui.dirty = true;
+                            ctx.ui.stats.battery_held = battery_held;
+                            ctx.ui.stats.energy_saver = energy_saver;
+                            ctx.ui.stats_changed();
                         }
+                        // The stats thread too: its next reading replaces the one shown here.
+                        ctx.sys_ctrl.trigger_refresh();
                     }
                 });
             }
@@ -1655,8 +2085,18 @@ unsafe extern "system" fn wnd_proc(
             with_ctx(|ctx| {
                 if wparam.0 == TIMER_CLOCK_ID {
                     // Re-arm for exact next minute boundary (:00) â€” only 1 wake/min!
-                    let _ = SetTimer(ctx.hwnd, TIMER_CLOCK_ID, ms_until_next_minute(), None);
-                    ctx.ui.dirty = true;
+                    let _ = SetTimer(
+                        ctx.hwnd,
+                        TIMER_CLOCK_ID,
+                        clock_tick_ms(ctx.clock_timer_fast),
+                        None,
+                    );
+                    ctx.ui.clock_ticked();
+                    // Fallback for a missed shell-hook notice: one cheap read a second.
+                    refresh_kbd(ctx, false);
+                } else if wparam.0 == TIMER_KBD_ID {
+                    let _ = KillTimer(ctx.hwnd, TIMER_KBD_ID);
+                    refresh_kbd(ctx, false);
                 } else if wparam.0 == TIMER_STUDIO_HW_ID {
                     if ctx.ui.show_studio() {
                         ctx.ui.hardware = ctx.perf.profile(&ctx.ui.config);
@@ -1940,7 +2380,33 @@ unsafe extern "system" fn wnd_proc(
             });
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
+        topbar::WM_APP_TOPBAR_CB => {
+            // Shell AppBar notification (may arrive synchronously inside SHAppBarMessage):
+            // never re-enter here, defer the re-layout.
+            if wparam.0 as u32 == windows::Win32::UI::Shell::ABN_POSCHANGED {
+                let _ = PostMessageW(hwnd, topbar::WM_APP_TOPBAR_RESEAT, WPARAM(0), LPARAM(0));
+            }
+            LRESULT(0)
+        }
+        topbar::WM_APP_TOPBAR_RESEAT => {
+            with_ctx(|ctx| {
+                if !ctx.drag.active && topbar::reseat() {
+                    let (_, _, expand_up, align, rect, actual_dpi) =
+                        position_window(ctx.hwnd, &ctx.ui.config, ctx.dpi);
+                    ctx.dpi = actual_dpi;
+                    ctx.win_rect = rect;
+                    ctx.ui.set_anchor(expand_up, align);
+                    ctx.ui.dirty = true;
+                    sync_timers(ctx);
+                }
+            });
+            LRESULT(0)
+        }
         WM_DESTROY => {
+            let _ = windows::Win32::UI::WindowsAndMessaging::DeregisterShellHookWindow(hwnd);
+            // Tray host gone (Explorer has every icon) and Windows' banners back on.
+            with_ctx(|ctx| ctx.shell_ctrl.shutdown());
+            topbar::release();
             set_window_owner(hwnd, HWND::default());
             PostQuitMessage(0);
             LRESULT(0)
@@ -1951,6 +2417,11 @@ unsafe extern "system" fn wnd_proc(
                     ctx.taskbar_owner = HWND::default();
                     ctx.tray.re_add();
                     sync_timers(ctx);
+                    true
+                } else if ctx.wm_shellhook != 0 && msg == ctx.wm_shellhook {
+                    if wparam.0 & 0x7FFF == HSHELL_LANGUAGE {
+                        refresh_kbd(ctx, true);
+                    }
                     true
                 } else {
                     false
@@ -1964,6 +2435,50 @@ unsafe extern "system" fn wnd_proc(
             }
         }
     }
+}
+
+/// Top Bar keyboard language pill: the layout of the window in front (and, with `list`, the
+/// installed layouts). Only while the pill is shown.
+fn refresh_kbd(ctx: &mut AppContext, list: bool) {
+    if !(ctx.ui.bar_mode && ctx.ui.config.show_kbd_lang) {
+        return;
+    }
+    let layouts = (list || ctx.ui.kbd_layouts.is_empty()).then(crate::kbd_win::list);
+    ctx.ui.set_kbd(crate::kbd_win::current(), layouts);
+}
+
+/// The exe path and computer name launch-at-sign-in was registered for.
+fn autostart_identity() -> (String, String) {
+    let exe = std::env::current_exe()
+        .map(|e| e.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    (exe, std::env::var("COMPUTERNAME").unwrap_or_default())
+}
+
+/// Keeps launch-at-sign-in in step with the saved setting when the app folder was moved or
+/// copied to another PC (portable data), and moves an old `Run`-key registration over to the
+/// faster logon task. Registration runs on a background thread so startup never waits on it.
+fn sync_autostart(cfg: &mut AppConfig) {
+    let run_key = system::has_run_key_autostart();
+    if run_key {
+        cfg.start_with_windows = true;
+    }
+    if !cfg.start_with_windows {
+        return;
+    }
+    let (path, host) = autostart_identity();
+    let moved = run_key || cfg.autostart_path != path || cfg.autostart_host != host;
+    if moved {
+        cfg.autostart_path = path;
+        cfg.autostart_host = host;
+        let _ = config::save_config(cfg);
+    }
+    // Once per start: the setting is on, so a task that has gone missing is registered again.
+    std::thread::spawn(move || {
+        if moved || !system::has_logon_task() {
+            let _ = system::set_start_with_windows(true);
+        }
+    });
 }
 
 pub fn run() {
@@ -1990,7 +2505,7 @@ pub fn run() {
     }
 
     let mut initial_cfg = config::load_config();
-    initial_cfg.start_with_windows = system::is_start_with_windows();
+    sync_autostart(&mut initial_cfg);
     let mut perf_state = PerfState::new(&initial_cfg);
 
     let hinstance = unsafe { GetModuleHandleW(None).unwrap_or_default() };
@@ -2019,7 +2534,7 @@ pub fn run() {
         CreateWindowExW(
             ex_style,
             class_name,
-            PCWSTR(w!("Rustamic").as_ptr()),
+            PCWSTR(w!("GlassTopBar").as_ptr()),
             WS_POPUP,
             0,
             0,
@@ -2101,7 +2616,13 @@ pub fn run() {
     // Start background native services (NON-BLOCKING startup â€” zero duplicate sync Core Audio calls!)
     let hwnd_raw = hwnd.0 as isize;
     let media_ctrl =
-        media::start_media_service(hwnd_raw, WM_APP_MEDIA, initial_cfg.web_browsing_mode);
+        media::start_media_service(
+            hwnd_raw,
+            WM_APP_MEDIA,
+            initial_cfg.web_browsing_mode,
+            initial_cfg.find_covers,
+            hidden_media_ids(&initial_cfg),
+        );
     let lyrics_ctrl = lyrics::start_lyrics_service(hwnd_raw, WM_APP_LYRICS);
     let notif_ctrl = notifications::start_notification_service(
         hwnd_raw,
@@ -2115,6 +2636,9 @@ pub fn run() {
         initial_cfg.show_battery,
         initial_cfg.show_privacy_dots,
     );
+    let widgets_ctrl = crate::widgets_win::start(hwnd_raw, WM_APP_WIDGETS);
+    let shell_ctrl =
+        crate::shell_win::start(hwnd_raw, WM_APP_SHELL, initial_cfg.show_notifications);
     let volume_latest = Arc::new(Mutex::new(VolumeState::default()));
     let audio_devices_latest = Arc::new(Mutex::new(Vec::<AudioDevice>::new()));
     audio::start_volume_monitor(
@@ -2128,6 +2652,15 @@ pub fn run() {
     let mut ui_state = UiState::new(initial_cfg.clone(), hw_profile);
     ui_state.set_anchor(init_expand_up, init_align);
     let wm_taskbar_created = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
+    // Keyboard language changes (Alt+Shift, Win+Space, any app) for the Top Bar pill.
+    let wm_shellhook = unsafe {
+        if windows::Win32::UI::WindowsAndMessaging::RegisterShellHookWindow(hwnd).as_bool() {
+            RegisterWindowMessageW(w!("SHELLHOOK"))
+        } else {
+            0
+        }
+    };
+    system::watch_energy_saver(hwnd);
     let tray_icon = TrayIcon::new(hwnd, WM_APP_TRAY);
 
     unsafe {
@@ -2146,18 +2679,23 @@ pub fn run() {
             hwnd,
             dpi: actual_dpi,
             win_rect: init_rect,
+            cursor_near_bar: false,
+            bar_only_since: None,
             ui: ui_state,
             perf: perf_state,
             media_ctrl,
             lyrics_ctrl,
             notif_ctrl,
             sys_ctrl,
+            widgets_ctrl,
+            shell_ctrl,
             volume_latest,
             audio_devices_latest,
             spectrum,
             caps_lock_on: init_caps,
             num_lock_on: init_num,
             ctrl_held: false,
+            on_bare_bar: false,
             has_laptop_lcd: init_brightness.is_some(),
             last_brightness: init_brightness,
             brightness_timer_on: false,
@@ -2168,8 +2706,10 @@ pub fn run() {
             last_capsule_click: None,
             click_through: true,
             cursor_in_halo: false,
+            island_hover: false,
             last_cursor_pt: None,
             last_hit_check: Instant::now() - std::time::Duration::from_secs(1),
+            hit_check_at: None,
             last_raw_input_at: Instant::now() - std::time::Duration::from_secs(1),
             hover_guard_ms: 0,
             studio_timer_on: false,
@@ -2178,8 +2718,10 @@ pub fn run() {
             last_topmost_bump: Instant::now() - std::time::Duration::from_secs(1),
             taskbar_owner: HWND::default(),
             wm_taskbar_created,
+            wm_shellhook,
             fullscreen_timer_on: false,
             clock_timer_on: false,
+            clock_timer_fast: false,
             pending_gpu_trim: false,
             pending_manual_trim: false,
             idle_trimmed: false,
@@ -2190,6 +2732,8 @@ pub fn run() {
             visible: true,
             hidden_by_fullscreen: false,
         };
+        refresh_monitor_hz(&mut ctx);
+        refresh_kbd(&mut ctx, true);
         sync_timers(&mut ctx);
         *cell.borrow_mut() = Some(ctx);
     });
@@ -2211,6 +2755,9 @@ pub fn run() {
     let mut device_lost_retry_at: Option<Instant> = None;
     let frame_timer = HighResTimer::new();
     let mut last_frame = Instant::now();
+    // When the running animation's next frame is due (its own rate, e.g. 20 Hz EQ bars): other
+    // wake-ups (input, the present thread's "done") must not draw it sooner.
+    let mut next_anim_at: Option<Instant> = None;
     let mut msg = MSG::default();
 
     'main_loop: loop {
@@ -2225,6 +2772,8 @@ pub fn run() {
         }
 
         let mut wait_us: Option<u64> = None;
+        // A frame waits for the display to take the last one (`NativeRenderer::frame_slot`).
+        let mut frame_slot_wait: Option<HANDLE> = None;
         let mut drag_out_path: Option<String> = None;
 
         APP_CTX.with(|cell| {
@@ -2260,8 +2809,18 @@ pub fn run() {
                     }
                 }
 
+                if ctx.hit_check_at.is_some_and(|t| Instant::now() >= t) {
+                    ctx.hit_check_at = None;
+                    evaluate_hover_from_cursor(ctx, false);
+                }
+
                 let scale = (ctx.dpi / 96.0).max(1.0);
-                let target_pw = (CANVAS_W * scale).round() as u32;
+                // Top Bar mode stretches the window to the monitor width: size from the real rect.
+                let target_pw = if topbar::layout().is_some() {
+                    (ctx.win_rect.right - ctx.win_rect.left).max(1) as u32
+                } else {
+                    (CANVAS_W * scale).round() as u32
+                };
                 let target_ph = (CANVAS_H * scale).round() as u32;
                 let needs_rebuild = renderer_opt.as_ref().is_none_or(|r| r.device_lost);
                 if needs_rebuild
@@ -2276,6 +2835,8 @@ pub fn run() {
                             device_lost_retry_at = None;
                             ctx.ui.art = None;
                             ctx.ui.art_id = 0;
+                            ctx.ui.media_icon = None;
+                            ctx.ui.media_icon_for = (String::new(), 0);
                             ctx.ui.dirty = true;
                         }
                         Err(_) => {
@@ -2289,6 +2850,31 @@ pub fn run() {
                     return;
                 };
                 renderer.resize(target_pw, target_ph, ctx.dpi);
+                let bar_spec = topbar::layout().map(|l| BarSpec {
+                    x: l.bar_x,
+                    y: l.bar_y,
+                    w: l.bar_w,
+                    h: l.bar_h,
+                    r: l.bar_h * 0.5,
+                    island_dx: l.offset_x,
+                    preset: ctx.ui.config.glass_preset.clone(),
+                    glass_alpha: ctx.ui.config.glass_opacity,
+                    specular: ctx.ui.config.specular_intensity,
+                    shadow: ctx.ui.config.shadow_intensity,
+                });
+                if ctx.ui.bar_mode != bar_spec.is_some() {
+                    ctx.ui.bar_mode = bar_spec.is_some();
+                    ctx.ui.dirty = true;
+                    sync_timers(ctx);
+                }
+                ctx.widgets_ctrl.set_active(ctx.ui.bar_mode);
+                ctx.ui.bar_rect = topbar::layout().map(|l| RectF {
+                    x: l.bar_x - l.offset_x,
+                    y: l.bar_y,
+                    w: l.bar_w,
+                    h: l.bar_h,
+                });
+                renderer.set_bar(bar_spec);
 
                 let animating = ctx.ui.is_animating();
                 let deadline_due = ctx
@@ -2297,7 +2883,12 @@ pub fn run() {
                     .map(|us| us <= 1_500)
                     .unwrap_or(false);
 
-                if animating || ctx.ui.dirty || deadline_due {
+                let anim_due = animating
+                    && next_anim_at.is_none_or(|t| {
+                        Instant::now() + std::time::Duration::from_micros(500) >= t
+                    });
+
+                if anim_due || ctx.ui.dirty || ctx.ui.bar_dirty || deadline_due {
                     let now = Instant::now();
                     // When waking from static kernel sleep (`!animating`), start frame 0 with a crisp
                     // 120Hz `dt` instead of a clamped 50ms jump so lyric transitions NEVER skip their opening frames!
@@ -2324,6 +2915,9 @@ pub fn run() {
                     let prev_cap = ctx.ui.capsule_rect;
                     let effects = ctx.ui.tick(dt);
                     apply_effects(ctx, effects);
+                    if std::mem::take(&mut ctx.ui.rehover) {
+                        evaluate_hover_from_cursor(ctx, true);
+                    }
                     let want_sys = ctx.ui.wants_live_sys_stats();
                     if ctx.sys_ctrl.active_flag.swap(want_sys, Ordering::Relaxed) != want_sys
                         && want_sys
@@ -2342,20 +2936,59 @@ pub fn run() {
                         evaluate_hover_from_cursor(ctx, true);
                     }
 
-                    if animating || ctx.ui.dirty {
+                    // The last frame is still on its way out (GPU busy): draw this one when the
+                    // present thread wakes the window; input keeps flowing meanwhile.
+                    // Frames last a whole number of display refreshes.
+                    let refresh_hz = ctx.perf.detected_refresh_hz.clamp(30, 500);
+                    let target_hz =
+                        perf::resolve_fps_target(refresh_hz, ctx.ui.config.target_fps);
+                    // The most refreshes per frame that still reaches the target rate
+                    // (60 fps on 165 Hz: 2 refreshes = 82.5 fps).
+                    let per_frame = (refresh_hz / target_hz.max(1)).max(1);
+                    // A present waits for 4 at most: the frame timer does the rest.
+                    let interval = per_frame.min(4);
+                    renderer.set_present_interval(interval, refresh_hz);
+                    let mut rendered = false;
+                    let wants = animating || ctx.ui.dirty || ctx.ui.bar_dirty;
+                    if wants && !renderer.present_busy() && renderer.frame_slot() {
                         ctx.idle_trimmed = false;
+                        crate::notifications::set_icon_dpi(ctx.dpi as u32);
+                        // Before the new frame keeps the present thread busy: where presenting
+                        // waits for the display, the call below finds it busy every time.
+                        renderer.pump_panel();
                         ctx.ui.render(renderer);
+                        rendered = true;
+                    }
+                    // Still to draw (or animating on): sleep until the display takes the frame.
+                    if wants {
+                        frame_slot_wait = renderer.frame_wait_handle();
                     }
 
                     // Schedule next wake: continuous animation budget OR single one-shot deadline sleep!
                     if ctx.ui.is_animating() {
-                        let target_hz = perf::resolve_fps_target(
-                            ctx.perf.detected_refresh_hz,
-                            ctx.ui.config.target_fps,
-                        );
-                        let frame_budget_us = ctx.ui.desired_frame_us(target_hz);
-                        let spent_us = now.elapsed().as_micros() as u64;
-                        let frame_sleep = frame_budget_us.saturating_sub(spent_us).max(1000);
+                        // A whole number of refreshes (at least the present interval).
+                        let period_us = 1_000_000 / refresh_hz as u64;
+                        let frame_hz = refresh_hz / per_frame;
+                        let frames = ((ctx.ui.desired_frame_us(frame_hz) + period_us / 2)
+                            / period_us)
+                            .max(per_frame as u64);
+                        let frame_budget_us = frames * period_us - period_us / 2;
+                        if rendered {
+                            // At the display's own rate: the next frame as soon as the display
+                            // takes this one. Slower ones (EQ bars) on the refresh clock.
+                            next_anim_at = if frames <= interval as u64 {
+                                None
+                            } else {
+                                Some(perf::next_frame_wake(frames, interval as u64, refresh_hz).unwrap_or(
+                                    now + std::time::Duration::from_micros(frame_budget_us),
+                                ))
+                            };
+                        }
+                        let frame_sleep = next_anim_at
+                            .map_or(frame_budget_us, |t| {
+                                t.saturating_duration_since(Instant::now()).as_micros() as u64
+                            })
+                            .max(1000);
                         wait_us = Some(match ctx.ui.next_deadline_us() {
                             Some(d) => frame_sleep.min(d),
                             None => frame_sleep,
@@ -2363,6 +2996,16 @@ pub fn run() {
                     } else if let Some(deadline_sleep) = ctx.ui.next_deadline_us() {
                         wait_us = Some(deadline_sleep);
                     }
+                } else if animating {
+                    // Woken before the animation's next frame (input, the present thread): sleep
+                    // the rest of the frame.
+                    let left = next_anim_at.map_or(0, |t| {
+                        t.saturating_duration_since(Instant::now()).as_micros() as u64
+                    });
+                    wait_us = Some(match ctx.ui.next_deadline_us() {
+                        Some(d) => left.min(d),
+                        None => left,
+                    });
                 } else if let Some(deadline_sleep) = ctx.ui.next_deadline_us() {
                     // Static deadline pending (e.g. Volume HUD or Notification banner):
                     // 0 GPU redraws! Just sleep in kernel until the exact deadline expires!
@@ -2370,6 +3013,19 @@ pub fn run() {
                     wait_us = Some(deadline_sleep);
                 } else {
                     ctx.spectrum.set_active(false);
+                }
+                // The popup blur follows the frames the GPU has finished drawing.
+                if renderer_opt.as_mut().is_some_and(|r| r.pump_panel()) {
+                    wait_us = Some(wait_us.map_or(2_000, |w| w.min(2_000)));
+                }
+                // Grow the window for what was just drawn below the Top Bar, or wake to cut it
+                // down once nothing has been there (nor the pointer near) for a moment.
+                if let Some(us) = fit_window_height(ctx, Instant::now()) {
+                    wait_us = Some(wait_us.map_or(us, |w| w.min(us)));
+                }
+                if let Some(t) = ctx.hit_check_at {
+                    let us = (t.saturating_duration_since(Instant::now()).as_micros() as u64).max(500);
+                    wait_us = Some(wait_us.map_or(us, |w| w.min(us)));
                 }
             }
         });
@@ -2383,48 +3039,42 @@ pub fn run() {
         }
 
         unsafe {
-            match wait_us {
-                None => {
-                    // ZERO CPU USAGE: block completely in kernel until a Win32 / Raw Input message arrives!
-                    let _ = MsgWaitForMultipleObjectsEx(
-                        Some(&[]),
-                        INFINITE,
-                        QS_ALLINPUT,
-                        MWMO_INPUTAVAILABLE,
-                    );
-                    last_frame = Instant::now();
-                }
+            // Also wake when the display takes the last frame, if one is waiting to be drawn.
+            let slot = frame_slot_wait;
+            let mut handles: Vec<HANDLE> = Vec::with_capacity(2);
+            let mut timeout = INFINITE;
+            let wait = match wait_us {
+                // ZERO CPU USAGE: block completely in kernel until a Win32 / Raw Input message arrives!
+                None => true,
                 Some(us) if us >= 500 => {
-                    let waited = if let Some(h) = frame_timer.raw_handle() {
-                        if frame_timer.arm_us(us) {
-                            let handles: [HANDLE; 1] = [h];
-                            let _ = MsgWaitForMultipleObjectsEx(
-                                Some(&handles),
-                                INFINITE,
-                                QS_ALLINPUT,
-                                MWMO_INPUTAVAILABLE,
-                            );
-                            true
-                        } else {
-                            false
-                        }
-                    } else {
-                        false
-                    };
-                    if !waited {
-                        let ms = (us / 1000).clamp(1, u32::MAX as u64) as u32;
-                        let _ = MsgWaitForMultipleObjectsEx(
-                            Some(&[]),
-                            ms,
-                            QS_ALLINPUT,
-                            MWMO_INPUTAVAILABLE,
-                        );
+                    match frame_timer.raw_handle().filter(|_| frame_timer.arm_us(us)) {
+                        Some(h) => handles.push(h),
+                        None => timeout = (us / 1000).clamp(1, u32::MAX as u64) as u32,
                     }
-                    if us > 50_000 {
-                        last_frame = Instant::now();
+                    true
+                }
+                _ => false,
+            };
+            if wait {
+                if let Some(h) = slot {
+                    handles.push(h);
+                }
+                let r = MsgWaitForMultipleObjectsEx(
+                    Some(&handles),
+                    timeout,
+                    QS_ALLINPUT,
+                    MWMO_INPUTAVAILABLE,
+                );
+                if slot.is_some() && r.0 == WAIT_OBJECT_0.0 + handles.len() as u32 - 1 {
+                    if let Some(r) = renderer_opt.as_mut() {
+                        r.take_frame_signal();
                     }
                 }
-                _ => {}
+                match wait_us {
+                    None => last_frame = Instant::now(),
+                    Some(us) if us > 50_000 => last_frame = Instant::now(),
+                    _ => {}
+                }
             }
         }
     }
@@ -2439,6 +3089,7 @@ pub fn run() {
             let _ = UnhookWinEvent(menu_hook);
         }
     }
+    topbar::release();
     APP_CTX.with(|cell| {
         *cell.borrow_mut() = None;
     });

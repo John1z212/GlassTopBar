@@ -3,7 +3,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NotifBanner {
     pub id: u64,
     pub app_name: String,
@@ -14,6 +14,8 @@ pub struct NotifBanner {
     pub target_hwnd: isize,
     pub app_match_hint: String,
     pub unread_count: u32,
+    /// PNG/ICO bytes of the sending app's logo (toast notifications), when available.
+    pub icon_png: Option<Arc<Vec<u8>>>,
 }
 
 pub struct NotificationController {
