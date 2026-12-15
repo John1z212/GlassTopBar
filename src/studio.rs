@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::look::{self, Look};
+use crate::renderer::FontFamily;
 use i18n::Strings;
 
 const TEXT_PALETTE: [&str; 9] = [
@@ -20,6 +21,11 @@ const ACCENT_SAT: f32 = 0.75;
 const ROW_H: f32 = 48.0;
 const ROW_GAP: f32 = 8.0;
 const COLOR_ROW_H: f32 = 78.0;
+/// The plane of shades under an opened colour, and the list of fonts.
+const SHADES_H: f32 = 116.0;
+const FONT_COLS: usize = 2;
+const FONT_LINE_H: f32 = 30.0;
+const FONT_LIST_H: f32 = FONT_LINE_H * 7.0;
 /// Order row: pills on one line (more than that go on the next), and the height of a line.
 const ORDER_PER_LINE: usize = 8;
 const ORDER_LINE_H: f32 = 51.0;
@@ -41,6 +47,24 @@ struct Rows<'a> {
 impl Rows<'_> {
     fn hidden(&self, y: f32, h: f32) -> bool {
         y + h <= self.view_y || y >= self.view_y + self.view_h
+    }
+
+    /// Text on the accent: black or white, whichever reads better.
+    fn on_accent(&self) -> Rgba {
+        if self.accent.is_dark() {
+            Rgba::new(0.97, 0.97, 0.97, 1.0)
+        } else {
+            Rgba::new(0.04, 0.06, 0.10, 1.0)
+        }
+    }
+}
+
+/// Keeps what can be clicked inside the visible part (`y`, `h`) of the list it is in.
+fn clip_hits(items: &mut [HitItem], y: f32, h: f32) {
+    for item in items {
+        let y0 = item.rect.y.max(y);
+        item.rect.h = (item.rect.y + item.rect.h).min(y + h) - y0;
+        item.rect.y = y0;
     }
 }
 
@@ -70,26 +94,52 @@ pub(super) fn normalize_hex(raw: &str) -> Option<String> {
     }
 }
 
-/// `#rrggbb` of the fully bright colour with this hue (0..360).
-fn hue_hex(hue: f32, sat: f32) -> String {
-    format!("#{:06x}", hue_rgba(hue, sat).rgb_key())
+/// A colour as it is written on the web: a hex code (also `#RRGGBBAA`, `0x...`), `rgb(...)` or
+/// `hsl(...)`.
+pub(super) fn parse_color(text: &str) -> Option<String> {
+    let t = text.trim().to_ascii_lowercase();
+    let digits = t.trim_start_matches("0x").trim_start_matches('#').trim_end_matches(';');
+    let digits = if digits.len() == 8 { digits.get(..6)? } else { digits };
+    if let Some(hex) = normalize_hex(digits) {
+        return Some(hex);
+    }
+    let nums: Vec<f32> = t
+        .split(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .filter_map(|n| n.parse().ok())
+        .collect();
+    let &[a, b, c, ..] = nums.as_slice() else {
+        return None;
+    };
+    if t.starts_with("hsl") {
+        let (s, l) = ((b / 100.0).min(1.0), (c / 100.0).min(1.0));
+        let v = l + s * l.min(1.0 - l);
+        let s = if v > 0.0 { 2.0 * (1.0 - l / v) } else { 0.0 };
+        return Some(hex_of(hsv_rgba([a, s, v])));
+    }
+    let one = |n: f32| (n <= 255.0).then_some(n / 255.0);
+    Some(hex_of(Rgba::new(one(a)?, one(b)?, one(c)?, 1.0)))
 }
 
-fn hue_rgba(hue: f32, sat: f32) -> Rgba {
+fn hex_of(c: Rgba) -> String {
+    format!("#{:06x}", c.rgb_key())
+}
+
+/// Colour of a hue (0..360), saturation and brightness (0..1).
+fn hsv_rgba([hue, sat, val]: [f32; 3]) -> Rgba {
     let h = hue.rem_euclid(360.0) / 60.0;
     let channel = |n: f32| {
         let k = (n + h) % 6.0;
-        1.0 - sat * k.min(4.0 - k).clamp(0.0, 1.0)
+        val * (1.0 - sat * k.min(4.0 - k).clamp(0.0, 1.0))
     };
     Rgba::new(channel(5.0), channel(3.0), channel(1.0), 1.0)
 }
 
-/// Hue (0..360) of a colour, `None` for white and greys.
-fn hue_of(c: Rgba) -> Option<f32> {
+/// The other way round (hue 0 for white, greys and black).
+fn hsv_of(c: Rgba) -> [f32; 3] {
     let max = c.r.max(c.g).max(c.b);
     let d = max - c.r.min(c.g).min(c.b);
-    if d < 0.04 {
-        return None;
+    if d <= 0.0 {
+        return [0.0, 0.0, max];
     }
     let h = if max == c.r {
         (c.g - c.b) / d
@@ -98,7 +148,49 @@ fn hue_of(c: Rgba) -> Option<f32> {
     } else {
         (c.r - c.g) / d + 4.0
     };
-    Some((h * 60.0).rem_euclid(360.0))
+    [(h * 60.0).rem_euclid(360.0), d / max, max]
+}
+
+/// The fonts to choose from, read when the list opens.
+#[derive(Default)]
+pub(super) struct FontList {
+    all: Vec<FontFamily>,
+    /// Those (indices into `all`) whose name has `query` in it
+    shown: Vec<usize>,
+    pub(super) query: String,
+    pub(super) scroll: f32,
+    /// Where the list is on screen
+    pub(super) rect: RectF,
+}
+
+impl FontList {
+    /// Segoe comes with Windows; Inter and Plus Jakarta Sans are embedded (SIL OFL).
+    const BUILT_IN: [&'static str; 3] = ["Segoe UI Variable Text", "Inter", "Plus Jakarta Sans"];
+
+    fn load(&mut self, system: Vec<FontFamily>, used: &str) {
+        self.all = Self::BUILT_IN.map(|n| FontFamily { name: n.to_string(), viet: true }).into();
+        let rest = system.into_iter().filter(|f| !Self::BUILT_IN.contains(&f.name.as_str()));
+        self.all.extend(rest);
+        self.all[Self::BUILT_IN.len()..].sort_by_key(|f| f.name.to_lowercase());
+        self.search("");
+        let at = self.all.iter().position(|f| f.name.eq_ignore_ascii_case(used)).unwrap_or(0);
+        self.scroll = ((at / FONT_COLS) as f32 * FONT_LINE_H - FONT_LIST_H * 0.5).clamp(0.0, self.max_scroll());
+    }
+
+    pub(super) fn search(&mut self, text: &str) {
+        self.query = text.trim().to_string();
+        let q = self.query.to_lowercase();
+        self.shown = (0..self.all.len()).filter(|&i| self.all[i].name.to_lowercase().contains(&q)).collect();
+        self.scroll = 0.0;
+    }
+
+    pub(super) fn max_scroll(&self) -> f32 {
+        (self.shown.len().div_ceil(FONT_COLS) as f32 * FONT_LINE_H - FONT_LIST_H).max(0.0)
+    }
+
+    pub(super) fn scroll_to(&mut self, part: f32) {
+        self.scroll = self.max_scroll() * part.clamp(0.0, 1.0);
+    }
 }
 
 /// Glass colour of a coloured preset (the last three are the custom one's), `None` for the four
@@ -146,13 +238,45 @@ fn swatch(l: &Look) -> Rgba {
 }
 
 impl UiState {
+    /// A colour setting as hue, saturation and brightness.
+    fn hsv_in(&self, field: FieldId) -> [f32; 3] {
+        let hex = self.read_field_text(field);
+        let (of, hsv) = self.picked;
+        if of == field && hex_of(hsv_rgba(hsv)).eq_ignore_ascii_case(&hex) {
+            return hsv;
+        }
+        hsv_of(Rgba::from_hex(&hex, 1.0))
+    }
+
+    fn pick_hsv(&mut self, field: FieldId, hsv: [f32; 3]) {
+        self.picked = (field, hsv);
+        *self.color_mut(field) = hex_of(hsv_rgba(hsv));
+    }
+
     pub(super) fn apply_hue(&mut self, id: SliderId, hue: f32) {
         // The strip's right end is red again: stop just before it.
         let hue = hue.clamp(0.0, 359.0);
-        match id {
-            SliderId::TextHue => self.config.text_color = hue_hex(hue, TEXT_SAT),
-            SliderId::ToneHue => self.config.tone_color = hue_hex(hue, ACCENT_SAT),
-            _ => self.config.accent_color = hue_hex(hue, ACCENT_SAT),
+        let (field, sat) = match id {
+            SliderId::TextHue => (FieldId::TextColor, TEXT_SAT),
+            SliderId::ToneHue => (FieldId::ToneColor, ACCENT_SAT),
+            _ => (FieldId::AccentColor, ACCENT_SAT),
+        };
+        // The shade stays, unless it is one no hue shows in (white, grey, black).
+        let hsv = match self.hsv_in(field) {
+            [_, s, v] if (s >= 0.05 && v >= 0.10) || self.shades_open == Some(field) => [hue, s, v],
+            _ => [hue, sat, 1.0],
+        };
+        self.pick_hsv(field, hsv);
+    }
+
+    /// The mouse on the open plane of shades.
+    pub(super) fn apply_shade(&mut self) {
+        if let Some(field) = self.shades_open {
+            let p = self.shades_rect;
+            let sat = ((self.mouse_x - p.x) / p.w.max(1.0)).clamp(0.0, 1.0);
+            let val = 1.0 - ((self.mouse_y - p.y) / p.h.max(1.0)).clamp(0.0, 1.0);
+            let [hue, ..] = self.hsv_in(field);
+            self.pick_hsv(field, [hue, sat, val]);
         }
     }
 
@@ -377,11 +501,7 @@ impl UiState {
         };
         r.pop_rect_clip();
         // A control half scrolled out must not take clicks on the tabs above the list.
-        for item in &mut self.widgets[first_row..] {
-            let y0 = item.rect.y.max(view_y);
-            item.rect.h = (item.rect.y + item.rect.h).min(view_y + view_h) - y0;
-            item.rect.y = y0;
-        }
+        clip_hits(&mut self.widgets[first_row..], view_y, view_h);
         self.max_scroll = (end - top - view_h).max(0.0);
         if self.scroll_y > self.max_scroll {
             self.scroll_y = self.max_scroll;
@@ -514,7 +634,7 @@ impl UiState {
         y = self.row_toggle(r, c, y, tr.ambient_title, tr.ambient_sub, on, toggle(|c| &mut c.ambient_glow));
 
         y = self.section(r, c, y, tr.sec_text);
-        y = self.row_fonts(r, c, y, tr.font_family_title, tr.font_family_sub);
+        y = self.row_fonts(r, c, y, tr, lang == Lang::Vi);
         let pct = (self.config.font_scale * 100.0).round();
         let sub = i18n::font_scale_sub(lang, pct);
         let s = (SliderId::FontScale, pct, 85.0, 135.0);
@@ -523,9 +643,10 @@ impl UiState {
         let sub = i18n::font_weight_sub(lang, fw);
         let s = (SliderId::FontWeight, fw as f32, 400.0, 700.0);
         y = self.row_slider(r, c, y, tr.font_weight_title, &sub, s, FieldId::FontWeight, "");
-        let on = self.config.font_sharpness == "crisp";
-        let act = WidgetAction::SetFontSharpness(if on { "smooth" } else { "crisp" });
-        y = self.row_toggle(r, c, y, tr.text_shadow_title, tr.text_shadow_sub, on, act);
+        let edge = self.config.font_sharpness.clone();
+        let pill = |label, id: &'static str| (label, edge == id, WidgetAction::SetFontSharpness(id));
+        let pills = [pill(tr.edge_none, "smooth"), pill(tr.edge_shadow, "crisp"), pill(tr.edge_glow, "glow")];
+        y = self.row_pills(r, c, y, tr.text_shadow_title, tr.text_shadow_sub, &pills);
 
         y = self.section(r, c, y, tr.sec_glass);
         y = self.row_presets(r, c, y, lang);
@@ -778,7 +899,7 @@ impl UiState {
             let aw = (r.measure_text_width(tr.auto, c.family, 11.0 * c.fscale, 600) + 18.0).max(48.0);
             self.row_card(r, c, y, ROW_H, tr.target_fps_title, &sub, c.w - 116.0 - aw);
             let rect = RectF { x: c.x + c.w - 86.0 - aw, y: y + 12.0, w: aw, h: 24.0 };
-            self.pill(r, c, rect, tr.auto, auto, WidgetAction::SetTargetFpsAuto, None);
+            self.pill(r, c, rect, tr.auto, auto, WidgetAction::SetTargetFpsAuto);
             self.field_box(r, c, y + 11.0, FieldId::TargetFps, "Hz");
         }
         y += ROW_H + ROW_GAP;
@@ -813,7 +934,7 @@ impl UiState {
         r.draw_text(sub, x, y + 24.0, text_w, 16.0, c.family, size, c.base_w, white(0.65), TextAlign::Left, c.crisp);
     }
 
-    /// One choice button; `font` = written in another font than the panel's.
+    /// One choice button.
     #[allow(clippy::too_many_arguments)]
     fn pill(
         &mut self,
@@ -823,31 +944,25 @@ impl UiState {
         label: &str,
         active: bool,
         action: WidgetAction,
-        font: Option<&str>,
     ) {
         let hov = rect.contains(self.mouse_x, self.mouse_y);
-        // The chosen one is filled with the accent, its text black or white, whichever reads better.
+        // The chosen one is filled with the accent.
         let fill = match (active, hov) {
             (true, _) => c.accent,
             (false, true) => white(0.18),
             (false, false) => white(0.10),
         };
         r.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, 12.0, fill);
-        let on_accent = if c.accent.is_dark() {
-            Rgba::new(0.97, 0.97, 0.97, 1.0)
-        } else {
-            Rgba::new(0.04, 0.06, 0.10, 1.0)
-        };
         r.draw_text(
             label,
             rect.x,
             rect.y,
             rect.w,
             rect.h,
-            font.unwrap_or(c.family),
+            c.family,
             11.0 * c.fscale,
             if active { 700 } else { 600 },
-            if active { on_accent } else { white(0.82) },
+            if active { c.on_accent() } else { white(0.82) },
             TextAlign::Center,
             c.crisp,
         );
@@ -874,34 +989,136 @@ impl UiState {
             let mut x = c.x + c.w - 10.0 - total;
             for ((label, active, action), w) in pills.iter().zip(widths) {
                 let rect = RectF { x, y: y + 12.0, w, h: 24.0 };
-                self.pill(r, c, rect, label, *active, action.clone(), None);
+                self.pill(r, c, rect, label, *active, action.clone());
                 x += w + 5.0;
             }
         }
         y + ROW_H + ROW_GAP
     }
 
-    /// Fonts, each button written in its own font.
-    fn row_fonts(&mut self, r: &mut NativeRenderer, c: &Rows, y: f32, title: &str, sub: &str) -> f32 {
-        if !c.hidden(y, ROW_H) {
-            // Segoe comes with Windows; Inter and Plus Jakarta Sans are embedded (SIL OFL).
-            let fonts = [
-                ("Segoe Var", "Segoe UI Variable Text"),
-                ("Inter", "Inter"),
-                ("Jakarta", "Plus Jakarta Sans"),
-            ];
-            let widths = fonts.map(|(l, f)| (r.measure_text_width(l, f, 11.0 * c.fscale, 600) + 20.0).max(56.0));
-            let total = widths.iter().sum::<f32>() + 10.0;
-            self.row_card(r, c, y, ROW_H, title, sub, c.w - total - 30.0);
-            let mut x = c.x + c.w - 10.0 - total;
-            for ((label, font), w) in fonts.into_iter().zip(widths) {
-                let active = self.config.font_family.eq_ignore_ascii_case(font);
-                let rect = RectF { x, y: y + 12.0, w, h: 24.0 };
-                self.pill(r, c, rect, label, active, WidgetAction::SetFontFamily(font), Some(font));
-                x += w + 5.0;
-            }
+    /// The font in use, and under it the list to choose another from, each written in itself.
+    fn row_fonts(&mut self, r: &mut NativeRenderer, c: &Rows, y: f32, tr: &Strings, viet: bool) -> f32 {
+        let open = self.fonts.is_some();
+        let h = if open { ROW_H + 36.0 + FONT_LIST_H + 12.0 } else { ROW_H };
+        if open {
+            self.reveal_row(c, y, h);
         }
-        y + ROW_H + ROW_GAP
+        if c.hidden(y, h) {
+            if let Some(f) = &mut self.fonts {
+                f.rect = RectF::default();
+            }
+            return y + h + ROW_GAP;
+        }
+        let used = self.config.font_family.clone();
+        let size = 11.0 * c.fscale;
+        let w = (r.measure_text_width(&used, &used, size, 600) + 42.0).clamp(90.0, 230.0);
+        self.row_card(r, c, y, h, tr.font_family_title, tr.font_family_sub, c.w - w - 30.0);
+        let rect = RectF { x: c.x + c.w - 10.0 - w, y: y + 12.0, w, h: 24.0 };
+        self.drop_pill(r, c, rect, &used, &used, open, WidgetAction::ToggleFonts);
+        let Some(mut fonts) = self.fonts.take() else {
+            return y + h + ROW_GAP;
+        };
+        if fonts.all.is_empty() {
+            fonts.load(r.font_families(), &used);
+        }
+
+        let x = c.x + 12.0;
+        let w = c.w - 24.0;
+        let field = RectF { x, y: y + ROW_H, w, h: 28.0 };
+        let inner = RectF { x: x + 10.0, w: w - 20.0, ..field };
+        if self.field_frame(r, c, field, FieldId::FontSearch) {
+            self.edit_line(r, c, inner, size, TextAlign::Left);
+        } else {
+            let (text, a) = if fonts.query.is_empty() { (tr.font_search, 0.55) } else { (fonts.query.as_str(), 0.98) };
+            r.draw_text(text, inner.x, field.y, inner.w, 28.0, c.family, size, 600, white(a), TextAlign::Left, c.crisp);
+        }
+
+        let list = RectF { x, y: y + ROW_H + 36.0, w, h: FONT_LIST_H };
+        fonts.rect = list;
+        if fonts.shown.is_empty() {
+            r.draw_text(tr.font_none, x, list.y, w, 60.0, c.family, size, 600, white(0.6), TextAlign::Center, c.crisp);
+        }
+        r.push_rect_clip(list.x, list.y, list.w, list.h);
+        let first = self.widgets.len();
+        let cell = (w - 12.0) / FONT_COLS as f32;
+        let from = (fonts.scroll / FONT_LINE_H) as usize * FONT_COLS;
+        let lines = (FONT_LIST_H / FONT_LINE_H) as usize + 2;
+        for (i, &f) in fonts.shown.iter().enumerate().skip(from).take(lines * FONT_COLS) {
+            let rect = RectF {
+                x: x + (i % FONT_COLS) as f32 * cell,
+                y: list.y + (i / FONT_COLS) as f32 * FONT_LINE_H - fonts.scroll,
+                w: cell - 6.0,
+                h: FONT_LINE_H - 4.0,
+            };
+            if c.hidden(rect.y, rect.h) || rect.y >= list.y + list.h {
+                continue;
+            }
+            let f = &fonts.all[f];
+            let active = f.name.eq_ignore_ascii_case(&used);
+            let hov = list.contains(self.mouse_x, self.mouse_y) && rect.contains(self.mouse_x, self.mouse_y);
+            let (fill, ink) = match (active, hov) {
+                (true, _) => (c.accent, c.on_accent()),
+                (false, true) => (white(0.18), white(0.96)),
+                (false, false) => (white(0.06), white(0.90)),
+            };
+            r.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, 10.0, fill);
+            let mut tw = rect.w - 20.0;
+            if viet && !f.viet {
+                let (size, col) = (9.5 * c.fscale, ink.with_alpha(ink.a * 0.6));
+                let nw = r.measure_text_width(tr.font_no_viet, c.family, size, 600) + 4.0;
+                let nx = rect.x + rect.w - 10.0 - nw;
+                r.draw_text(tr.font_no_viet, nx, rect.y, nw, rect.h, c.family, size, 600, col, TextAlign::Right, c.crisp);
+                tw -= nw + 6.0;
+            }
+            let (tx, size) = (rect.x + 10.0, 12.5 * c.fscale);
+            r.draw_text(&f.name, tx, rect.y, tw, rect.h, &f.name, size, 500, ink, TextAlign::Left, c.crisp);
+            self.widgets.push(HitItem { rect, action: WidgetAction::SetFontFamily(f.name.clone()) });
+        }
+        r.pop_rect_clip();
+        clip_hits(&mut self.widgets[first..], list.y, list.h);
+        let max = fonts.max_scroll();
+        if max > 1.0 {
+            let len = (list.h * list.h / (list.h + max)).max(24.0);
+            let bar = RectF { x: x + w - 12.0, w: 16.0, ..list };
+            let hov = bar.contains(self.mouse_x, self.mouse_y);
+            let thumb = list.y + (list.h - len) * fonts.scroll / max;
+            r.fill_rounded_rect(x + w - 5.0, thumb, 4.0, len, 2.0, white(if hov { 0.55 } else { 0.32 }));
+            let action = WidgetAction::DragSlider { id: SliderId::FontScroll, min: 0.0, max: 1.0 };
+            self.widgets.push(HitItem { rect: bar, action });
+        }
+        self.fonts = Some(fonts);
+        y + h + ROW_GAP
+    }
+
+    /// Scrolls a row that just opened until all of it shows (from the next frame on).
+    fn reveal_row(&mut self, c: &Rows, y: f32, h: f32) {
+        if std::mem::take(&mut self.reveal) {
+            let below = (y + h + ROW_GAP) - (c.view_y + c.view_h);
+            self.scroll_y += below.min(y - c.view_y).max(0.0);
+            self.draw_again = true;
+        }
+    }
+
+    /// A button that opens something under it: its text, and an arrow pointing where it opens.
+    #[allow(clippy::too_many_arguments)]
+    fn drop_pill(
+        &mut self,
+        r: &mut NativeRenderer,
+        c: &Rows,
+        rect: RectF,
+        label: &str,
+        font: &str,
+        open: bool,
+        action: WidgetAction,
+    ) {
+        let hov = rect.contains(self.mouse_x, self.mouse_y);
+        r.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, 12.0, white(if hov || open { 0.20 } else { 0.11 }));
+        let (x, w, size) = (rect.x + 11.0, rect.w - 32.0, 11.0 * c.fscale);
+        r.draw_text(label, x, rect.y, w, rect.h, font, size, 600, white(0.94), TextAlign::Left, c.crisp);
+        let (ax, ay) = (rect.x + rect.w - 14.0, rect.y + rect.h * 0.5);
+        let d = if open { -2.0 } else { 2.0 };
+        r.draw_polyline(&[(ax - 3.6, ay - d), (ax, ay + d), (ax + 3.6, ay - d)], 1.6, r.ink(white(0.8)));
+        self.widgets.push(HitItem { rect, action });
     }
 
     /// The saved looks as little previews, what just happened to them, and the code to share one.
@@ -966,7 +1183,7 @@ impl UiState {
         for (label, act) in acts.into_iter().rev() {
             let bw = r.measure_text_width(label, c.family, 11.0 * c.fscale, 600) + 24.0;
             right -= bw;
-            self.pill(r, c, RectF { x: right, y: y1, w: bw, h: 24.0 }, label, false, WidgetAction::Look(act), None);
+            self.pill(r, c, RectF { x: right, y: y1, w: bw, h: 24.0 }, label, false, WidgetAction::Look(act));
             right -= gap;
         }
         let size = 11.0 * c.fscale;
@@ -979,16 +1196,15 @@ impl UiState {
             let copy = RectF { x: c.x + c.w - 12.0 - copy_w, y: y2, w: copy_w, h: 28.0 };
             let paste = RectF { x: copy.x - gap - paste_w, y: y2, w: paste_w, h: 28.0 };
             let field = RectF { x: x0, y: y2, w: paste.x - gap - x0, h: 28.0 };
-            let focused = self.field_frame(r, c, field, FieldId::LookCode);
-            let (text, a) = if focused {
-                (self.edit_text(), 0.98)
+            let inner = RectF { x: field.x + 10.0, w: field.w - 20.0, ..field };
+            if self.field_frame(r, c, field, FieldId::LookCode) {
+                self.edit_line(r, c, inner, size, TextAlign::Left);
             } else {
-                (tr.look_code_hint.to_string(), 0.55)
-            };
-            let (fx, fw) = (field.x + 10.0, field.w - 20.0);
-            r.draw_text(&text, fx, y2, fw, 28.0, c.family, size, 600, white(a), TextAlign::Left, c.crisp);
-            self.pill(r, c, paste, tr.look_paste, false, WidgetAction::Look(LookAct::Paste), None);
-            self.pill(r, c, copy, tr.look_copy, false, WidgetAction::Look(LookAct::Copy), None);
+                let (text, col) = (tr.look_code_hint, white(0.55));
+                r.draw_text(text, inner.x, y2, inner.w, 28.0, c.family, size, 600, col, TextAlign::Left, c.crisp);
+            }
+            self.pill(r, c, paste, tr.look_paste, false, WidgetAction::Look(LookAct::Paste));
+            self.pill(r, c, copy, tr.look_copy, false, WidgetAction::Look(LookAct::Copy));
         }
         y + h + ROW_GAP
     }
@@ -1145,7 +1361,7 @@ impl UiState {
                     h: pill_h,
                 };
                 let active = self.config.glass_preset == id;
-                self.pill(r, c, rect, label, active, WidgetAction::SetGlassPreset(id), None);
+                self.pill(r, c, rect, label, active, WidgetAction::SetGlassPreset(id));
             }
         }
         y + h + ROW_GAP
@@ -1205,7 +1421,8 @@ impl UiState {
         y + ROW_H + ROW_GAP
     }
 
-    /// Colour: ready-made dots, a strip with every hue, and a box for the exact hex code.
+    /// Colour: ready-made dots, a strip with every hue, a box for the exact hex code, and a plane
+    /// with every shade of the hue that opens under them.
     #[allow(clippy::too_many_arguments)]
     fn row_color(
         &mut self,
@@ -1219,9 +1436,18 @@ impl UiState {
         field: FieldId,
         pick: fn(&'static str) -> WidgetAction,
     ) -> f32 {
-        if !c.hidden(y, COLOR_ROW_H) {
-            self.row_card(r, c, y, COLOR_ROW_H, title, sub, c.w - 110.0);
-            self.field_box(r, c, y + 11.0, field, "");
+        let open = self.shades_open == Some(field);
+        let h = COLOR_ROW_H + if open { SHADES_H + 14.0 } else { 0.0 };
+        if open {
+            self.reveal_row(c, y, h);
+        }
+        if !c.hidden(y, h) {
+            let tr = i18n::tr(Lang::from_code(&self.config.language));
+            let pw = r.measure_text_width(tr.shades, c.family, 11.0 * c.fscale, 600) + 34.0;
+            self.row_card(r, c, y, h, title, sub, c.w - 124.0 - pw);
+            let more = RectF { x: c.x + c.w - 96.0 - pw, y: y + 12.0, w: pw, h: 24.0 };
+            self.drop_pill(r, c, more, tr.shades, c.family, open, WidgetAction::ToggleShades(field));
+            self.color_box(r, c, y + 11.0, field);
             let cur = self.read_field_text(field);
             let mid = y + 59.0;
             for (i, hex) in palette.iter().enumerate() {
@@ -1237,18 +1463,16 @@ impl UiState {
             }
             let sx = c.x + 22.0 + palette.len() as f32 * 24.0 + 4.0;
             let strip = RectF { x: sx, y: mid - 11.0, w: c.x + c.w - 18.0 - sx, h: 22.0 };
-            const STEPS: usize = 40;
-            let sw = strip.w / STEPS as f32;
-            for i in 0..STEPS {
-                let col = hue_rgba(i as f32 * 360.0 / STEPS as f32, sat);
-                // Half a DIP over the next one, so no seam shows between two steps.
-                r.fill_rounded_rect(strip.x + i as f32 * sw, mid - 4.0, sw + 0.5, 8.0, 0.0, col);
-            }
+            r.draw_hue_strip(strip.x, mid - 4.0, strip.w, 8.0, if open { 1.0 } else { sat });
+            let [hue, cur_sat, val] = self.hsv_in(field);
             let cur = Rgba::from_hex(&cur, 1.0);
-            if let Some(h) = hue_of(cur) {
-                let tx = strip.x + strip.w * h / 360.0;
-                r.fill_circle(tx, mid, 8.0, white(1.0));
-                r.fill_circle(tx, mid, 6.0, cur);
+            let pure = hsv_rgba([hue, 1.0, 1.0]);
+            let knob = |r: &NativeRenderer, x: f32, y: f32, col: Rgba| {
+                r.fill_circle(x, y, 8.0, Rgba::new(0.97, 0.97, 0.97, 1.0));
+                r.fill_circle(x, y, 6.0, col);
+            };
+            if open || cur_sat >= 0.04 {
+                knob(r, strip.x + strip.w * hue / 360.0, mid, if open { pure } else { cur });
             }
             self.widgets.push(HitItem {
                 rect: strip,
@@ -1258,8 +1482,18 @@ impl UiState {
                     max: 360.0,
                 },
             });
+            if open {
+                let p = RectF { x: c.x + 14.0, y: y + COLOR_ROW_H, w: c.w - 28.0, h: SHADES_H };
+                self.shades_rect = p;
+                r.draw_shade_plane(p.x, p.y, p.w, p.h, 10.0, pure);
+                // The knob stays whole at the edges.
+                let (kx, ky) = (p.x + p.w * cur_sat, p.y + p.h * (1.0 - val));
+                knob(r, kx.clamp(p.x + 6.0, p.x + p.w - 6.0), ky.clamp(p.y + 6.0, p.y + p.h - 6.0), cur);
+                let action = WidgetAction::DragSlider { id: SliderId::Shade, min: 0.0, max: 1.0 };
+                self.widgets.push(HitItem { rect: p, action });
+            }
         }
-        y + COLOR_ROW_H + ROW_GAP
+        y + h + ROW_GAP
     }
 
     /// Frame of a text box, which a click puts the cursor in. Whether the cursor is there.
@@ -1277,30 +1511,71 @@ impl UiState {
         focused
     }
 
-    /// What is typed in the focused text box, with its blinking cursor.
-    fn edit_text(&self) -> String {
-        let ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis();
-        format!("{}{}", self.edit_buffer, if (ms / 500).is_multiple_of(2) { "|" } else { "" })
+    /// What is being typed in the box, with its selection and blinking cursor. It scrolls to keep
+    /// the cursor in sight.
+    fn edit_line(&mut self, r: &mut NativeRenderer, c: &Rows, area: RectF, size: f32, align: TextAlign) {
+        let mut stops = r.caret_stops(self.edit.text(), c.family, size, 600);
+        let (caret, end) = (stops[self.edit.caret_char()], stops[stops.len() - 1]);
+        let spare = area.w - end - 1.5;
+        let x = if align == TextAlign::Right && spare > 0.0 {
+            area.x + spare
+        } else {
+            area.x - (caret - area.w + 2.0).max(0.0)
+        };
+        let x = x.round();
+        for s in &mut stops {
+            *s += x;
+        }
+        let mid = area.y + area.h * 0.5;
+        r.push_rect_clip(area.x - 1.0, area.y, area.w + 3.0, area.h);
+        let sel = self.edit.selection_chars();
+        if !sel.is_empty() {
+            let (from, to) = (stops[sel.start], stops[sel.end]);
+            r.fill_rounded_rect(from - 1.0, mid - 8.5, to - from + 2.0, 17.0, 3.0, c.accent.with_alpha(0.50));
+        }
+        let col = white(0.98);
+        r.draw_text(self.edit.text(), x, area.y, end + 8.0, area.h, c.family, size, 600, col, TextAlign::Left, c.crisp);
+        if self.edit_at.elapsed().as_millis() % 1000 < 500 {
+            let cx = x + caret + 0.5;
+            r.draw_line(cx, mid - 7.5, cx, mid + 7.5, 1.4, r.ink(col));
+        }
+        r.pop_rect_clip();
+        self.edit_stops = stops;
     }
 
-    /// Text box at the row's right end: a number with its unit, or a hex colour.
+    /// Box with a colour's hex code at the row's right end; only the digits are typed.
+    fn color_box(&mut self, r: &mut NativeRenderer, c: &Rows, y: f32, field: FieldId) {
+        let rect = RectF { x: c.x + c.w - 90.0, y, w: 80.0, h: 26.0 };
+        let focused = self.field_frame(r, c, rect, field);
+        let size = 11.5 * c.fscale.min(1.1);
+        let hash_w = r.measure_text_width("#", c.family, size, 600).ceil();
+        let (x, w) = (rect.x + 9.0, rect.w - 16.0);
+        let digits = RectF { x: x + hash_w + 1.0, w: w - hash_w - 1.0, ..rect };
+        r.draw_text("#", x, y, hash_w + 4.0, rect.h, c.family, size, 600, white(0.55), TextAlign::Left, c.crisp);
+        if focused {
+            self.edit_line(r, c, digits, size, TextAlign::Left);
+        } else {
+            let text = self.read_field_text(field);
+            let (text, col) = (text.trim_start_matches('#'), white(0.98));
+            r.draw_text(text, digits.x, y, digits.w, rect.h, c.family, size, 600, col, TextAlign::Left, c.crisp);
+        }
+    }
+
+    /// Box with a number and its unit at the row's right end.
     fn field_box(&mut self, r: &mut NativeRenderer, c: &Rows, y: f32, field: FieldId, unit: &str) {
         let rect = RectF { x: c.x + c.w - 80.0, y, w: 70.0, h: 26.0 };
-        let text = if self.field_frame(r, c, rect, field) {
-            self.edit_text()
+        let focused = self.field_frame(r, c, rect, field);
+        let unit_w = if unit.is_empty() { 0.0 } else { 20.0 };
+        let number = RectF { x: rect.x + 8.0, w: rect.w - 16.0 - unit_w, ..rect };
+        let size = 12.0 * c.fscale;
+        if focused {
+            self.edit_line(r, c, number, size, TextAlign::Right);
         } else {
-            self.read_field_text(field)
-        };
-        if matches!(field, FieldId::TextColor | FieldId::AccentColor | FieldId::ToneColor) {
-            let (x, w, size) = (rect.x + 4.0, rect.w - 8.0, 11.0 * c.fscale.min(1.1));
-            r.draw_text(&text, x, rect.y, w, rect.h, c.family, size, 600, white(0.98), TextAlign::Center, c.crisp);
-        } else {
-            let unit_w = if unit.is_empty() { 0.0 } else { 20.0 };
-            let (x, w, size) = (rect.x + 8.0, rect.w - 16.0 - unit_w, 12.0 * c.fscale);
-            r.draw_text(&text, x, rect.y, w, rect.h, c.family, size, 600, white(0.98), TextAlign::Right, c.crisp);
-            let (x, size) = (rect.x + rect.w - unit_w - 6.0, 10.5 * c.fscale);
-            r.draw_text(unit, x, rect.y, unit_w, rect.h, c.family, size, 600, white(0.56), TextAlign::Right, c.crisp);
+            let (text, col) = (self.read_field_text(field), white(0.98));
+            r.draw_text(&text, number.x, y, number.w, rect.h, c.family, size, 600, col, TextAlign::Right, c.crisp);
         }
+        let (x, size) = (rect.x + rect.w - unit_w - 6.0, 10.5 * c.fscale);
+        r.draw_text(unit, x, y, unit_w, rect.h, c.family, size, 600, white(0.56), TextAlign::Right, c.crisp);
     }
 }
 
@@ -1318,14 +1593,38 @@ mod tests {
     }
 
     #[test]
-    fn hue_round_trips() {
-        assert_eq!(hue_hex(0.0, 1.0), "#ff0000");
-        assert_eq!(hue_hex(120.0, 1.0), "#00ff00");
-        assert_eq!(hue_hex(240.0, 1.0), "#0000ff");
-        for h in [10.0f32, 95.0, 200.0, 345.0] {
-            let back = hue_of(Rgba::from_hex(&hue_hex(h, TEXT_SAT), 1.0)).unwrap();
-            assert!((back - h).abs() < 2.0, "{h} -> {back}");
+    fn colours_from_the_web_are_read() {
+        for text in ["#40A1FF", "40a1ff", "0x40A1FF", "#40A1FFCC", " rgb(64, 161, 255)", "rgba(64,161,255,0.5)", "64 161 255"] {
+            assert_eq!(parse_color(text).as_deref(), Some("#40a1ff"), "{text}");
         }
-        assert!(hue_of(Rgba::from_hex("#ffffff", 1.0)).is_none());
+        assert_eq!(parse_color("#fff").as_deref(), Some("#ffffff"));
+        assert_eq!(parse_color("hsl(0, 100%, 50%)").as_deref(), Some("#ff0000"));
+        assert_eq!(parse_color("hsl(120, 100%, 25%)").as_deref(), Some("#008000"));
+        for bad in ["", "#fffff", "hello", "ch\u{1eef}", "rgb(1, 2)", "rgb(300, 0, 0)"] {
+            assert_eq!(parse_color(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn every_colour_survives_hue_and_shade() {
+        assert_eq!(hex_of(hsv_rgba([120.0, 1.0, 1.0])), "#00ff00");
+        assert_eq!(hex_of(hsv_rgba([240.0, 1.0, 0.5])), "#000080");
+        for rgb in (0..0x1000000u32).step_by(4099) {
+            let hex = format!("#{rgb:06x}");
+            assert_eq!(hex_of(hsv_rgba(hsv_of(Rgba::from_hex(&hex, 1.0)))), hex);
+        }
+    }
+
+    #[test]
+    fn fonts_are_found_by_name() {
+        let named = |n: &str| FontFamily { name: n.to_string(), viet: true };
+        let mut f = FontList::default();
+        f.load(vec![named("Verdana"), named("Inter"), named("arial")], "Verdana");
+        let names: Vec<&str> = f.all.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["Segoe UI Variable Text", "Inter", "Plus Jakarta Sans", "arial", "Verdana"]);
+        f.search("VER");
+        assert_eq!(f.shown, [4]);
+        f.search("nothing");
+        assert_eq!((f.shown.len(), f.max_scroll()), (0, 0.0));
     }
 }

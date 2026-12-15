@@ -791,6 +791,8 @@ impl MacApp {
                 | UiEffect::SetBluetooth(_)
                 | UiEffect::CopyLook(_)
                 | UiEffect::PasteLook
+                | UiEffect::CopyText(_)
+                | UiEffect::PasteText
                 | UiEffect::TrayClick(..) => {}
                 UiEffect::TrimRam => {
                     self.renderer.trim_gpu_memory();

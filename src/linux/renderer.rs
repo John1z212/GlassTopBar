@@ -63,6 +63,33 @@ impl Rgba {
         0.299 * self.r + 0.587 * self.g + 0.114 * self.b < 0.35
     }
 
+    /// Relative luminance (0..1) as WCAG counts contrast with it.
+    fn luminance(self) -> f32 {
+        let lin = |c: f32| if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) };
+        0.2126 * lin(self.r) + 0.7152 * lin(self.g) + 0.0722 * lin(self.b)
+    }
+
+    /// WCAG contrast between two colours: 1 = the same, 21 = black on white.
+    pub fn contrast(self, other: Rgba) -> f32 {
+        let (a, b) = (self.luminance(), other.luminance());
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    /// Paler by `t` (0..1), in the same hue.
+    pub fn paler(self, t: f32) -> Rgba {
+        let f = |c: f32| c + (1.0 - c) * t;
+        Rgba::new(f(self.r), f(self.g), f(self.b), self.a)
+    }
+
+    /// The rim `TextEdge::Glow` puts around this colour: the same hue, far darker or far paler.
+    fn glow(self) -> Rgba {
+        if self.luminance() > 0.18 {
+            Rgba::new(self.r * 0.16, self.g * 0.16, self.b * 0.16, self.a)
+        } else {
+            self.paler(0.86)
+        }
+    }
+
     pub fn rgb_key(self) -> u32 {
         let r = (self.r.clamp(0.0, 1.0) * 255.0).round() as u32;
         let g = (self.g.clamp(0.0, 1.0) * 255.0).round() as u32;
@@ -79,6 +106,23 @@ impl Rgba {
         )
         .unwrap_or(Color::TRANSPARENT)
     }
+}
+
+/// What is drawn around text so it stays readable on whatever is behind it.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TextEdge {
+    None,
+    /// A dark copy just below
+    Shadow,
+    /// A soft rim on every side, in a deep (or pale) shade of the text's own colour
+    Glow,
+}
+
+/// A font family to choose from.
+pub struct FontFamily {
+    pub name: String,
+    /// Has the accented letters of Vietnamese.
+    pub viet: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -335,8 +379,8 @@ pub struct NativeRenderer {
     ink: Rgba,
     tone: Option<Rgba>,
     art_strength: f32,
-    /// Soft shadow under the Top Bar text (the "Text shadow" setting).
-    pub text_shadow: bool,
+    /// What is drawn around text (the "Text shadow" setting).
+    pub text_edge: TextEdge,
 
     fonts: Vec<FontEntry>,
     family_map: HashMap<String, Option<usize>>,
@@ -374,7 +418,7 @@ impl NativeRenderer {
             ink: Rgba::new(1.0, 1.0, 1.0, 1.0),
             tone: None,
             art_strength: 1.0,
-            text_shadow: true,
+            text_edge: TextEdge::Shadow,
             fonts: vec![inter, jakarta],
             family_map: HashMap::with_capacity(8),
             fallback_paths: HashMap::with_capacity(8),
@@ -587,7 +631,11 @@ impl NativeRenderer {
 
     pub fn begin_frame(&mut self, sharpness: &str) {
         self.hint_text = sharpness != "smooth";
-        self.text_shadow = sharpness == "crisp";
+        self.text_edge = match sharpness {
+            "smooth" => TextEdge::None,
+            "glow" => TextEdge::Glow,
+            _ => TextEdge::Shadow,
+        };
         self.clip_stack.borrow_mut().clear();
 
         let mut pm_opt = self.pixmap.borrow_mut();
@@ -742,6 +790,65 @@ impl NativeRenderer {
         pb.cubic_to(x, y + rad - k, x + rad - k, y, x + rad, y);
         pb.close();
         pb.finish()
+    }
+
+    /// API parity with the Windows renderer: icons go without the glow here.
+    pub fn draw_with_glow(&self, _col: Rgba, draw: impl Fn(&Self)) {
+        draw(self);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fill_rect_gradient(
+        &self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        r: f32,
+        end: (f32, f32),
+        stops: Vec<GradientStop>,
+    ) {
+        let Some(path) = Self::rounded_rect_path(x, y, w, h, r) else {
+            return;
+        };
+        let (from, to) = (Point::from_xy(x, y), Point::from_xy(end.0, end.1));
+        let Some(shader) = LinearGradient::new(from, to, stops, SpreadMode::Pad, Transform::identity()) else {
+            return;
+        };
+        let paint = Paint {
+            shader,
+            anti_alias: true,
+            ..Default::default()
+        };
+        let tf = self.transform();
+        let s = self.scale;
+        self.ensure_pixmap();
+        self.with_clip_mask(x * s - 1.0, y * s - 1.0, (x + w) * s + 1.0, (y + h) * s + 1.0, |mask| {
+            if let Some(pm) = self.pixmap.borrow_mut().as_mut() {
+                pm.fill_path(&path, &paint, FillRule::Winding, tf, mask);
+            }
+        });
+    }
+
+    /// A strip with every hue from left to right, at this saturation and full brightness.
+    pub fn draw_hue_strip(&mut self, x: f32, y: f32, w: f32, h: f32, sat: f32) {
+        let pure = [(1, 0, 0), (1, 1, 0), (0, 1, 0), (0, 1, 1), (0, 0, 1), (1, 0, 1), (1, 0, 0)];
+        let at = |c: i32| 1.0 - sat * (1 - c) as f32;
+        let stops = pure
+            .iter()
+            .enumerate()
+            .map(|(i, &(r, g, b))| GradientStop::new(i as f32 / 6.0, Rgba::new(at(r), at(g), at(b), 1.0).to_skia()))
+            .collect();
+        self.fill_rect_gradient(x, y, w, h, h * 0.5, (x + w, y), stops);
+    }
+
+    /// Every shade of one hue: white to the pure colour from left to right, black at the bottom.
+    pub fn draw_shade_plane(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, hue: Rgba) {
+        let (white, black) = (Rgba::new(1.0, 1.0, 1.0, 1.0), Rgba::new(0.0, 0.0, 0.0, 1.0));
+        let veil = |from: Rgba, to: Rgba| vec![GradientStop::new(0.0, from.to_skia()), GradientStop::new(1.0, to.to_skia())];
+        self.fill_rounded_rect(x, y, w, h, r, hue);
+        self.fill_rect_gradient(x, y, w, h, r, (x + w, y), veil(white, white.with_alpha(0.0)));
+        self.fill_rect_gradient(x, y, w, h, r, (x, y + h), veil(black.with_alpha(0.0), black));
     }
 
     pub fn fill_rounded_rect(&self, x: f32, y: f32, w: f32, h: f32, r: f32, color: Rgba) {
@@ -1678,6 +1785,17 @@ impl NativeRenderer {
         key
     }
 
+    /// Where each character of `text` starts, and where the last one ends (DIP from the first).
+    pub fn caret_stops(&mut self, text: &str, family: &str, size: f32, weight: u16) -> Vec<f32> {
+        let ends = text.char_indices().map(|(i, _)| i).chain([text.len()]);
+        ends.map(|i| self.measure_text_width(&text[..i], family, size, weight)).collect()
+    }
+
+    /// Every font on this computer that can write text, by name, after the built-in ones.
+    pub fn font_families(&self) -> Vec<FontFamily> {
+        system_font_families()
+    }
+
     pub fn measure_text_width(&mut self, text: &str, family: &str, size: f32, weight: u16) -> f32 {
         if text.is_empty() {
             return 0.0;
@@ -2052,8 +2170,11 @@ impl NativeRenderer {
         if text.is_empty() || w <= 1.0 || h <= 1.0 || color.a <= 0.001 {
             return;
         }
-        let color = self.ink(color);
-        let crisp_shadow = crisp_shadow && !color.is_dark();
+        let raw = color;
+        let color = self.ink(raw);
+        // Dark text of its own colour (on an accent button) already has what it needs behind it.
+        let own_dark = raw == color && color.is_dark();
+        let edge = if crisp_shadow && !own_dark { self.text_edge } else { TextEdge::None };
         let scale = self.scale;
         let box_x = (x * scale).round();
         let box_y = (y * scale).round();
@@ -2125,7 +2246,23 @@ impl NativeRenderer {
             let dst_w = self.phys_w as i32;
             let data = pm.data_mut();
 
-            if crisp_shadow {
+            if edge == TextEdge::Glow {
+                let byte = |c: f32| (c.clamp(0.0, 1.0) * 255.0).round() as u32;
+                let glow = color.glow();
+                let near = (0.7 * scale).round().max(1.0) as i32;
+                let far = ((1.4 * scale).round() as i32).max(near + 1);
+                for (d, a) in [(far, 0.10), (near, 0.26)] {
+                    let k = (d as f32 * 0.7).round() as i32;
+                    for (dx, dy) in [(0, -d), (k, -k), (d, 0), (k, k), (0, d), (-k, k), (-d, 0), (-k, -k)] {
+                        for &(key, gx, gy) in &positioned {
+                            if let Some(Some(rg)) = self.glyph_cache.get(&key) {
+                                let (r, g, b) = (byte(glow.r), byte(glow.g), byte(glow.b));
+                                blit_glyph_u8(data, dst_w, rg, gx + dx, gy + dy, r, g, b, byte(glow.a * a), clip);
+                            }
+                        }
+                    }
+                }
+            } else if edge == TextEdge::Shadow && !color.is_dark() {
                 let shadow_off = scale.round().max(1.0) as i32;
                 let sa = ((0.52 * color.a).clamp(0.0, 1.0) * 255.0).round() as u32;
                 for &(key, gx, gy) in &positioned {
@@ -2279,6 +2416,27 @@ fn system_font_for_family(family: &str) -> Option<String> {
 fn system_fallback_paths_for_char(cp: u32) -> Vec<String> {
     let pattern = format!(":charset={cp:x}");
     fc_match_path(&pattern).into_iter().collect()
+}
+
+/// Text fonts by name; the second question is which of them also have Vietnamese letters.
+#[cfg(target_os = "linux")]
+fn system_font_families() -> Vec<FontFamily> {
+    let list = |pattern: &str| -> std::collections::BTreeSet<String> {
+        let out = Command::new("fc-list").args([pattern, "family"]).output();
+        let text = out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+        text.lines().filter_map(|l| l.split(',').next()).map(|n| n.trim().to_string()).collect()
+    };
+    let viet = list(":charset=1ec7");
+    let latin = list(":charset=61").into_iter().filter(|n| !n.is_empty());
+    latin.map(|name| FontFamily { viet: viet.contains(&name), name }).collect()
+}
+
+/// The ones `system_font_for_family` can find.
+#[cfg(target_os = "macos")]
+fn system_font_families() -> Vec<FontFamily> {
+    ["SF Pro", "Helvetica Neue", "Menlo", "PingFang SC"]
+        .map(|n| FontFamily { name: n.to_string(), viet: n != "PingFang SC" })
+        .into()
 }
 
 #[cfg(target_os = "macos")]

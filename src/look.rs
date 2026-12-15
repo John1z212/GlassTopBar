@@ -27,6 +27,8 @@ pub struct Look {
     pub font_family: String,
     pub font_weight: u16,
     pub text_shadow: bool,
+    /// The soft rim in place of the shadow
+    pub text_glow: bool,
 }
 
 impl Default for Look {
@@ -51,7 +53,8 @@ impl Look {
             accent_color: c.accent_color.clone(),
             font_family: c.font_family.clone(),
             font_weight: c.font_weight,
-            text_shadow: c.font_sharpness == "crisp",
+            text_shadow: c.font_sharpness != "smooth",
+            text_glow: c.font_sharpness == "glow",
         }
     }
 
@@ -86,7 +89,12 @@ impl Look {
         c.accent_color = self.accent_color.clone();
         c.font_family = self.font_family.clone();
         c.font_weight = self.font_weight.clamp(400, 700);
-        c.font_sharpness = if self.text_shadow { "crisp" } else { "smooth" }.to_string();
+        c.font_sharpness = match (self.text_shadow, self.text_glow) {
+            (false, _) => "smooth",
+            (true, false) => "crisp",
+            (true, true) => "glow",
+        }
+        .to_string();
     }
 
     /// The look as one line of letters and digits to send to somebody.
@@ -107,7 +115,7 @@ impl Look {
             hex(&self.accent_color),
             self.font_family.replace('|', " "),
             self.font_weight.to_string(),
-            u8::from(self.text_shadow).to_string(),
+            (u8::from(self.text_shadow) + u8::from(self.text_glow)).to_string(),
             "end".to_string(),
         ];
         format!("{CODE_PREFIX}{}", encode(fields.join("|").as_bytes()))
@@ -157,7 +165,8 @@ impl Look {
             accent_color: hex(f[10])?,
             font_family: font.to_string(),
             font_weight: f[12].parse().ok().filter(|w| (400..=700).contains(w))?,
-            text_shadow: flag(f[13])?,
+            text_shadow: f[13] == "2" || flag(f[13])?,
+            text_glow: f[13] == "2",
         })
     }
 }
@@ -198,6 +207,7 @@ mod tests {
         c.set_glass_preset("custom");
         c.tone_color = "#12ab9f".to_string();
         c.art_strength = 1.5;
+        c.font_sharpness = "glow".to_string();
         c.text_color = "#fde68a".to_string();
         c.font_family = "Phông chữ Đẹp".to_string();
         let look = Look::of(&c);

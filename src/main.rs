@@ -43,6 +43,7 @@ mod ui;
 #[cfg(target_os = "windows")]
 mod topbar;
 mod reminders;
+mod textedit;
 mod widgets;
 #[cfg(target_os = "windows")]
 mod widgets_win;

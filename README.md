@@ -12,7 +12,7 @@ The left side of the bar shows the window you are in and how much RAM, CPU and G
 
 The island in the middle shows the song that is playing, with controls, a visualizer and synced lyrics. It works with Spotify, YouTube, Apple Music and most other players that Windows knows about. Notifications show up there too, and clicking one opens it. It also has a volume popup, a focus timer and a shelf where you can drop files for later.
 
-There are eight glass styles, and one of them can be any colour you like. Looks can be saved and shared as a short code.
+There are eight glass styles, and one of them can be any colour you like. You can also pick the text colour, the accent colour and any font installed on your PC. If the text ends up close to the colour of the glass, the app adjusts it so you can still read it. Looks can be saved and shared as a short code.
 
 All widgets are on when you first run the app. To turn off the ones you don't need, open Settings with the gear on the island.
 

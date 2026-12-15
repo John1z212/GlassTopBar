@@ -34,10 +34,10 @@ use windows::Win32::Graphics::DirectComposition::{
     DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
 };
 use windows::Win32::Graphics::DirectWrite::{
-    DWriteCreateFactory, IDWriteFactory, IDWriteFactory5, IDWriteFontCollection,
+    DWriteCreateFactory, IDWriteFactory, IDWriteFactory5, IDWriteFont, IDWriteFontCollection,
     IDWriteInMemoryFontFileLoader, IDWriteTextFormat, IDWriteTextLayout,
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-    DWRITE_FONT_WEIGHT, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+    DWRITE_FONT_WEIGHT, DWRITE_LINE_SPACING_METHOD_UNIFORM, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
     DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
     DWRITE_WORD_WRAPPING_WRAP,
@@ -112,12 +112,56 @@ impl Rgba {
         0.299 * self.r + 0.587 * self.g + 0.114 * self.b < 0.35
     }
 
+    /// Relative luminance (0..1) as WCAG counts contrast with it.
+    fn luminance(self) -> f32 {
+        let lin = |c: f32| if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) };
+        0.2126 * lin(self.r) + 0.7152 * lin(self.g) + 0.0722 * lin(self.b)
+    }
+
+    /// WCAG contrast between two colours: 1 = the same, 21 = black on white.
+    pub fn contrast(self, other: Rgba) -> f32 {
+        let (a, b) = (self.luminance(), other.luminance());
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    /// Paler by `t` (0..1), in the same hue.
+    pub fn paler(self, t: f32) -> Rgba {
+        let f = |c: f32| c + (1.0 - c) * t;
+        Rgba::new(f(self.r), f(self.g), f(self.b), self.a)
+    }
+
+    /// The rim `TextEdge::Glow` puts around this colour: the same hue, far darker or far paler.
+    fn glow(self) -> Rgba {
+        if self.luminance() > 0.18 {
+            Rgba::new(self.r * 0.16, self.g * 0.16, self.b * 0.16, self.a)
+        } else {
+            self.paler(0.86)
+        }
+    }
+
     pub fn rgb_key(self) -> u32 {
         let r = (self.r.clamp(0.0, 1.0) * 255.0).round() as u32;
         let g = (self.g.clamp(0.0, 1.0) * 255.0).round() as u32;
         let b = (self.b.clamp(0.0, 1.0) * 255.0).round() as u32;
         (r << 16) | (g << 8) | b
     }
+}
+
+/// What is drawn around text so it stays readable on whatever is behind it.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TextEdge {
+    None,
+    /// A dark copy just below
+    Shadow,
+    /// A soft rim on every side, in a deep (or pale) shade of the text's own colour
+    Glow,
+}
+
+/// A font family to choose from.
+pub struct FontFamily {
+    pub name: String,
+    /// Has the accented letters of Vietnamese.
+    pub viet: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -240,8 +284,13 @@ pub struct NativeRenderer {
     ink: Rgba,
     tone: Option<Rgba>,
     art_strength: f32,
-    /// Soft shadow under the Top Bar text (the "Text shadow" setting).
-    pub text_shadow: bool,
+    /// What is drawn around text (the "Text shadow" setting).
+    pub text_edge: TextEdge,
+    /// While an icon's glow is drawn: every solid colour becomes this one, its alpha times the other.
+    glow_pass: std::cell::Cell<Option<(Rgba, f32)>>,
+    /// Hue strips by the saturation (%) they show, and the two veils of `draw_shade_plane`.
+    hue_brushes: HashMap<u8, ID2D1LinearGradientBrush>,
+    shade_brushes: Option<(ID2D1LinearGradientBrush, ID2D1LinearGradientBrush)>,
     dwrite: IDWriteFactory,
     fonts_loaded: bool,
     _font_loader: Option<IDWriteInMemoryFontFileLoader>,
@@ -739,7 +788,10 @@ impl NativeRenderer {
                 ink: Rgba::new(1.0, 1.0, 1.0, 1.0),
                 tone: None,
                 art_strength: 1.0,
-                text_shadow: true,
+                text_edge: TextEdge::Shadow,
+                glow_pass: std::cell::Cell::new(None),
+                hue_brushes: HashMap::new(),
+                shade_brushes: None,
                 frame_clip: None,
                 bar_art_key: (0, 0, 0),
                 device_lost: false,
@@ -1172,7 +1224,11 @@ impl NativeRenderer {
     }
 
     pub fn begin_frame(&mut self, sharpness: &str) {
-        self.text_shadow = sharpness == "crisp";
+        self.text_edge = match sharpness {
+            "smooth" => TextEdge::None,
+            "glow" => TextEdge::Glow,
+            _ => TextEdge::Shadow,
+        };
         self.frame_clip = self.begin_frame_clear();
         self.island_dx = 0.0;
     }
@@ -1313,9 +1369,104 @@ impl NativeRenderer {
     }
 
     pub fn set_brush(&self, color: Rgba) {
+        let color = match self.glow_pass.get() {
+            Some((c, k)) => c.with_alpha(color.a * k),
+            None => color,
+        };
         unsafe {
             self.brush.SetColor(&color.to_d2d());
         }
+    }
+
+    /// Steps of `TextEdge::Glow` around a shape: how far (DIP, whole physical pixels) and how
+    /// strong. The near ring carries it, the far one lets it fade out.
+    fn glow_steps(&self) -> impl Iterator<Item = (f32, f32, f32)> {
+        let k = self.px_scale();
+        let near = (0.7 * k).round().max(1.0);
+        let far = (1.4 * k).round().max(near + 1.0);
+        const DIRS: [(f32, f32); 8] =
+            [(0.0, -1.0), (0.7, -0.7), (1.0, 0.0), (0.7, 0.7), (0.0, 1.0), (-0.7, 0.7), (-1.0, 0.0), (-0.7, -0.7)];
+        [(far, 0.10), (near, 0.26)].into_iter().flat_map(move |(d, a)| {
+            DIRS.into_iter().map(move |(x, y)| ((x * d).round() / k, (y * d).round() / k, a))
+        })
+    }
+
+    /// Draws an icon (main colour `col`), with the same glow around it as the text has.
+    pub fn draw_with_glow(&self, col: Rgba, draw: impl Fn(&Self)) {
+        if self.text_edge == TextEdge::Glow {
+            let glow = self.ink(col).glow();
+            for (dx, dy, a) in self.glow_steps() {
+                self.glow_pass.set(Some((glow, a)));
+                let at = Matrix3x2 { M32: dy, ..translation(self.island_dx + dx) };
+                unsafe { self.dc.SetTransform(&at) };
+                draw(self);
+            }
+            self.glow_pass.set(None);
+            unsafe { self.dc.SetTransform(&translation(self.island_dx)) };
+        }
+        draw(self);
+    }
+
+    fn fill_rect_with(&self, x: f32, y: f32, w: f32, h: f32, r: f32, brush: &ID2D1LinearGradientBrush) {
+        let rr = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h },
+            radiusX: r,
+            radiusY: r,
+        };
+        unsafe { self.dc.FillRoundedRectangle(&rr, brush) };
+    }
+
+    /// A strip with every hue from left to right, at this saturation and full brightness.
+    pub fn draw_hue_strip(&mut self, x: f32, y: f32, w: f32, h: f32, sat: f32) {
+        let key = (sat * 100.0).round() as u8;
+        if !self.hue_brushes.contains_key(&key) {
+            let pure = [(1, 0, 0), (1, 1, 0), (0, 1, 0), (0, 1, 1), (0, 0, 1), (1, 0, 1), (1, 0, 0)];
+            let at = |c: i32| 1.0 - sat * (1 - c) as f32;
+            let stops: Vec<D2D1_GRADIENT_STOP> = pure
+                .iter()
+                .enumerate()
+                .map(|(i, &(cr, cg, cb))| D2D1_GRADIENT_STOP {
+                    position: i as f32 / 6.0,
+                    color: Rgba::new(at(cr), at(cg), at(cb), 1.0).to_d2d(),
+                })
+                .collect();
+            let Some(b) = self.make_linear_brush(&stops) else {
+                return;
+            };
+            self.hue_brushes.insert(key, b);
+        }
+        let b = &self.hue_brushes[&key];
+        unsafe {
+            b.SetStartPoint(D2D_POINT_2F { x, y });
+            b.SetEndPoint(D2D_POINT_2F { x: x + w, y });
+        }
+        self.fill_rect_with(x, y, w, h, h * 0.5, b);
+    }
+
+    /// Every shade of one hue: white to the pure colour from left to right, black at the bottom.
+    pub fn draw_shade_plane(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, hue: Rgba) {
+        if self.shade_brushes.is_none() {
+            let veil = |from: Rgba, to: Rgba| {
+                self.make_linear_brush(&[
+                    D2D1_GRADIENT_STOP { position: 0.0, color: from.to_d2d() },
+                    D2D1_GRADIENT_STOP { position: 1.0, color: to.to_d2d() },
+                ])
+            };
+            let (white, black) = (Rgba::new(1.0, 1.0, 1.0, 1.0), Rgba::new(0.0, 0.0, 0.0, 1.0));
+            self.shade_brushes = veil(white, white.with_alpha(0.0)).zip(veil(black.with_alpha(0.0), black));
+        }
+        let Some((white, black)) = &self.shade_brushes else {
+            return;
+        };
+        unsafe {
+            white.SetStartPoint(D2D_POINT_2F { x, y });
+            white.SetEndPoint(D2D_POINT_2F { x: x + w, y });
+            black.SetStartPoint(D2D_POINT_2F { x, y });
+            black.SetEndPoint(D2D_POINT_2F { x, y: y + h });
+        }
+        self.fill_rounded_rect(x, y, w, h, r, hue);
+        self.fill_rect_with(x, y, w, h, r, white);
+        self.fill_rect_with(x, y, w, h, r, black);
     }
 
     pub fn fill_rounded_rect(&self, x: f32, y: f32, w: f32, h: f32, r: f32, color: Rgba) {
@@ -2428,6 +2579,10 @@ impl NativeRenderer {
                 TextAlign::Right => DWRITE_TEXT_ALIGNMENT_TRAILING,
             };
             let _ = fmt.SetTextAlignment(ta);
+            if matches!(key.family, FontFamilyKey::Custom(_)) {
+                // Some fonts ask for lines twice as tall: every one sits where Segoe would.
+                let _ = fmt.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, size * 1.33, size * 1.06);
+            }
             let _ = fmt.SetParagraphAlignment(if wrap {
                 DWRITE_PARAGRAPH_ALIGNMENT_NEAR
             } else {
@@ -2487,6 +2642,74 @@ impl NativeRenderer {
         }
         self.width_cache.insert(cache_key, measured);
         measured
+    }
+
+    /// Where each character of `text` starts, and where the last one ends (DIP from the first).
+    pub fn caret_stops(&mut self, text: &str, family: &str, size: f32, weight: u16) -> Vec<f32> {
+        let Some(fmt) = self.get_text_format(family, size, weight, TextAlign::Left, false) else {
+            return vec![0.0; text.chars().count() + 1];
+        };
+        with_utf16(text, |wide| unsafe {
+            let layout = self.dwrite.CreateTextLayout(wide, &fmt, 20000.0, 100.0).ok();
+            let mut at = 0u32;
+            let stop = |unit: u32| {
+                let (mut x, mut y, mut m) = (0.0, 0.0, Default::default());
+                if let Some(l) = &layout {
+                    let _ = l.HitTestTextPosition(unit, false, &mut x, &mut y, &mut m);
+                }
+                x
+            };
+            let mut xs: Vec<f32> = text
+                .chars()
+                .map(|c| {
+                    let x = stop(at);
+                    at += c.len_utf16() as u32;
+                    x
+                })
+                .collect();
+            xs.push(stop(at));
+            xs
+        })
+    }
+
+    /// Every font on this PC that can write text, by name, after the built-in ones.
+    pub fn font_families(&self) -> Vec<FontFamily> {
+        let mut list: Vec<FontFamily> = Vec::new();
+        unsafe {
+            let mut col: Option<IDWriteFontCollection> = None;
+            let _ = self.dwrite.GetSystemFontCollection(&mut col, false);
+            let Some(col) = col else {
+                return list;
+            };
+            let has = |font: &IDWriteFont, c: char| font.HasCharacter(c as u32).is_ok_and(|b| b.as_bool());
+            for i in 0..col.GetFontFamilyCount() {
+                let found = || -> windows::core::Result<Option<FontFamily>> {
+                    let family = col.GetFontFamily(i)?;
+                    let font = family.GetFirstMatchingFont(
+                        DWRITE_FONT_WEIGHT(400),
+                        DWRITE_FONT_STRETCH_NORMAL,
+                        DWRITE_FONT_STYLE_NORMAL,
+                    )?;
+                    // Symbols only, or no Latin letters: the app could not be read in it.
+                    if font.IsSymbolFont().as_bool() || !has(&font, 'a') || !has(&font, '0') {
+                        return Ok(None);
+                    }
+                    let names = family.GetFamilyNames()?;
+                    let (mut at, mut exists) = (0u32, BOOL(0));
+                    names.FindLocaleName(windows::core::w!("en-us"), &mut at, &mut exists)?;
+                    if !exists.as_bool() {
+                        at = 0;
+                    }
+                    let mut name = vec![0u16; names.GetStringLength(at)? as usize + 1];
+                    names.GetString(at, &mut name)?;
+                    name.pop();
+                    let name = String::from_utf16_lossy(&name);
+                    Ok(Some(FontFamily { viet: has(&font, '\u{1ec7}'), name }))
+                };
+                list.extend(found().ok().flatten());
+            }
+        }
+        list
     }
 
     /// Draws an authentic Apple Liquid Glass circular button using cached GPU gradient brushes (0 COM allocs/frame!).
@@ -2986,8 +3209,11 @@ impl NativeRenderer {
         if text.is_empty() || w <= 1.0 || h <= 1.0 || color.a <= 0.001 {
             return;
         }
-        let color = self.ink(color);
-        let crisp_shadow = crisp_shadow && !color.is_dark();
+        let raw = color;
+        let color = self.ink(raw);
+        // Dark text of its own colour (on an accent button) already has what it needs behind it.
+        let own_dark = raw == color && color.is_dark();
+        let edge = if crisp_shadow && !own_dark { self.text_edge } else { TextEdge::None };
         let Some(fmt) = self.get_text_format(family, size, weight, align, false) else {
             return;
         };
@@ -3008,7 +3234,13 @@ impl NativeRenderer {
             } else {
                 D2D1_DRAW_TEXT_OPTIONS_CLIP
             };
-            if crisp_shadow {
+            if edge == TextEdge::Glow {
+                let glow = color.glow();
+                for (dx, dy, a) in self.glow_steps() {
+                    self.set_brush(glow.with_alpha(glow.a * a));
+                    self.dc.DrawTextLayout(D2D_POINT_2F { x: sx + dx, y: sy + dy }, &layout, &self.brush, opts);
+                }
+            } else if edge == TextEdge::Shadow && !color.is_dark() {
                 self.set_brush(Rgba::new(0.0, 0.0, 0.0, 0.54 * color.a));
                 self.dc.DrawTextLayout(
                     D2D_POINT_2F {

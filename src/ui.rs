@@ -5,12 +5,14 @@ use crate::lyrics::{LyricStatus, TrackLyrics};
 use crate::media::{MediaCommand, MediaInfo};
 use crate::notifications::NotifBanner;
 use crate::perf::HardwareProfile;
-use crate::renderer::{DecodedArt, NativeRenderer, Rgba, TextAlign};
+use crate::renderer::{DecodedArt, NativeRenderer, Rgba, TextAlign, TextEdge};
 use crate::system::SystemStats;
+use crate::textedit::{EditKey, TextEdit};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 #[path = "studio.rs"]
 mod studio;
+use studio::FontList;
 
 pub const CANVAS_W: f32 = 640.0;
 pub const CANVAS_H: f32 = 460.0;
@@ -25,7 +27,7 @@ const PICKER_PULL_UP: f32 = 10.0;
 /// A popup blur panel: rect with corner radius (x, y, w, h, r), and opacity.
 type PanelReq = ((f32, f32, f32, f32, f32), f32);
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct RectF {
     pub x: f32,
     pub y: f32,
@@ -90,6 +92,11 @@ pub enum FieldId {
     ToneLight,
     ArtStrength,
     LookCode,
+    FontSearch,
+}
+
+fn is_color(field: FieldId) -> bool {
+    matches!(field, FieldId::TextColor | FieldId::AccentColor | FieldId::ToneColor)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -116,6 +123,9 @@ pub enum SliderId {
     ToneStrength,
     ToneLight,
     ArtStrength,
+    /// The open colour's saturation and brightness (both axes of its plane)
+    Shade,
+    FontScroll,
 }
 
 /// Size (DIP) of the playing app's icon next to its name.
@@ -216,7 +226,10 @@ pub enum WidgetAction {
     SetTargetFpsAuto,
     SetMemoryMode(&'static str),
     SetFontSharpness(&'static str),
-    SetFontFamily(&'static str),
+    SetFontFamily(String),
+    /// Open / close the list of fonts, and the plane of shades under a colour.
+    ToggleFonts,
+    ToggleShades(FieldId),
     SetGlassPreset(&'static str),
     Look(LookAct),
     /// Press on a pill of the order row (index into `config::BAR_PILLS`)
@@ -278,6 +291,9 @@ pub enum UiEffect {
     /// A look's code to / from the clipboard
     CopyLook(String),
     PasteLook,
+    /// Text of the box being typed in to / from the clipboard
+    CopyText(String),
+    PasteText,
     RepositionWindow,
     SetFocusable(bool),
     MediaCmd(MediaCommand),
@@ -487,7 +503,8 @@ pub struct UiState {
     bar_blocks_left: Option<f32>,
     /// Top Bar: widest the collapsed Island may be between the pills on both sides.
     bar_island_room: f32,
-    bar_room_changed: bool,
+    /// The frame just drawn found something out that shows in the next one only.
+    draw_again: bool,
     /// Top Bar pills: fixed widths (per font/language) and repaint bookkeeping.
     bar_fixed: (u64, BarFixedW),
     /// Per pill group (right-side pills, RAM/CPU/GPU, active app): what it shows, and where.
@@ -667,7 +684,24 @@ pub struct UiState {
     /// Shown until the next click
     look_note: Option<LookNote>,
     pub focused_field: Option<FieldId>,
-    pub edit_buffer: String,
+    edit: TextEdit,
+    /// What was in the box before, for Esc.
+    edit_was: String,
+    /// Where its characters start (window DIPs) as last drawn, and since when the cursor shows.
+    edit_stops: Vec<f32>,
+    edit_at: Instant,
+    /// The mouse is selecting in it.
+    edit_drag: bool,
+    /// The colour last picked by hue / shade, as hue, saturation, brightness: its hex code alone
+    /// forgets the hue of a black or white.
+    picked: (FieldId, [f32; 3]),
+    /// The colour whose plane of shades is open, and where that is drawn.
+    shades_open: Option<FieldId>,
+    shades_rect: RectF,
+    /// One of those two just opened: scroll it into view.
+    reveal: bool,
+    /// The open list of fonts (dropped when it closes).
+    fonts: Option<FontList>,
     pub scroll_y: f32,
     pub max_scroll: f32,
     edge_reveal_until: Option<Instant>,
@@ -754,7 +788,7 @@ impl UiState {
             notif_chip_w: (u64::MAX, 0.0),
             bar_blocks_left: None,
             bar_island_room: CANVAS_W - 24.0,
-            bar_room_changed: false,
+            draw_again: false,
             bar_fixed: (0, BarFixedW::default()),
             bar_blocks_sig: [0; 3],
             panel_req: [None; 3],
@@ -892,7 +926,16 @@ impl UiState {
             look_undo: None,
             look_note: None,
             focused_field: None,
-            edit_buffer: String::new(),
+            edit: TextEdit::default(),
+            edit_was: String::new(),
+            edit_stops: Vec::new(),
+            edit_at: Instant::now(),
+            edit_drag: false,
+            picked: (FieldId::TextColor, [0.0; 3]),
+            shades_open: None,
+            shades_rect: RectF::default(),
+            reveal: false,
+            fonts: None,
             scroll_y: 0.0,
             max_scroll: 0.0,
             edge_reveal_until: None,
@@ -2580,7 +2623,10 @@ impl UiState {
             }
             return effects;
         }
-        if self.order_drag.is_some() {
+        if self.edit_drag {
+            self.edit.go_to_char(self.edit_char_at(x), true);
+            self.dirty = true;
+        } else if self.order_drag.is_some() {
             self.drag_bar_pill(x, y);
         } else if let Some((sid, rect, min, max)) = self.active_slider {
             self.apply_slider_pos(sid, rect, min, max, x, &mut effects, false);
@@ -2937,6 +2983,7 @@ impl UiState {
                 WidgetAction::SelectTab(tab) => {
                     self.studio_tab = tab;
                     self.scroll_y = 0.0;
+                    (self.fonts, self.shades_open) = (None, None);
                 }
                 WidgetAction::TrimRam => effects.push(UiEffect::TrimRamNow),
                 WidgetAction::ResetConfig => effects.push(UiEffect::ResetConfig),
@@ -2953,8 +3000,16 @@ impl UiState {
                     effects.push(UiEffect::SaveConfig);
                 }
                 WidgetAction::SetFontFamily(f) => {
-                    self.config.font_family = f.to_string();
+                    self.config.font_family = f;
                     effects.push(UiEffect::SaveConfig);
+                }
+                WidgetAction::ToggleFonts => {
+                    self.fonts = if self.fonts.is_some() { None } else { Some(FontList::default()) };
+                    self.reveal = self.fonts.is_some();
+                }
+                WidgetAction::ToggleShades(field) => {
+                    self.shades_open = if self.shades_open == Some(field) { None } else { Some(field) };
+                    self.reveal = self.shades_open.is_some();
                 }
                 WidgetAction::SetGlassPreset(p) => {
                     self.config.set_glass_preset(p);
@@ -3177,9 +3232,16 @@ impl UiState {
                     effects.push(UiEffect::SaveConfig);
                 }
                 WidgetAction::FocusField(field) => {
-                    self.focused_field = Some(field);
-                    self.edit_buffer = self.read_field_text(field);
-                    effects.push(UiEffect::SetFocusable(true));
+                    if self.focused_field == Some(field) {
+                        self.edit_press(x);
+                    } else {
+                        self.focused_field = Some(field);
+                        let text = self.read_field_text(field);
+                        self.edit = TextEdit::selected(text.trim_start_matches('#').to_string());
+                        self.edit_was = text;
+                        effects.push(UiEffect::SetFocusable(true));
+                    }
+                    self.edit_at = Instant::now();
                 }
                 WidgetAction::DragSlider { id, min, max } => {
                     self.active_slider = Some((id, rect, min, max));
@@ -3202,6 +3264,7 @@ impl UiState {
 
     pub fn on_mouse_up(&mut self, x: f32) -> Vec<UiEffect> {
         let mut effects = Vec::new();
+        self.edit_drag = false;
         if self.order_drag.take().is_some() {
             if std::mem::take(&mut self.order_moved) {
                 effects.push(UiEffect::SaveConfig);
@@ -3233,6 +3296,7 @@ impl UiState {
                     | SliderId::TextHue
                     | SliderId::AccentHue
                     | SliderId::ToneHue
+                    | SliderId::Shade
                     | SliderId::ToneStrength
                     | SliderId::ToneLight
                     | SliderId::ArtStrength
@@ -3310,6 +3374,10 @@ impl UiState {
             if step != 0 {
                 self.cal_shift_month(-step);
             }
+        } else if let Some(f) = self.fonts.as_mut().filter(|f| f.rect.contains(self.mouse_x, self.mouse_y)) {
+            // Three lines a notch
+            f.scroll = (f.scroll - delta as f32 * 0.75).clamp(0.0, f.max_scroll());
+            self.dirty = true;
         } else if self.show_studio() {
             self.scroll_y = (self.scroll_y - (delta as f32) * 0.35).clamp(0.0, self.max_scroll);
             self.dirty = true;
@@ -3464,8 +3532,8 @@ impl UiState {
                 return vec![UiEffect::PasteLook];
             }
             if ch == '\r' {
-                let code = std::mem::take(&mut self.edit_buffer);
-                return self.paste_look(Some(&code));
+                let code = std::mem::take(&mut self.edit);
+                return self.paste_look(Some(code.text()));
             }
         }
         if ch == '\r' || ch == '\n' {
@@ -3475,44 +3543,130 @@ impl UiState {
             return effects;
         }
         if ch == '\x1b' {
+            if let Some(hex) = studio::normalize_hex(&self.edit_was).filter(|_| is_color(field)) {
+                *self.color_mut(field) = hex;
+            }
             self.focused_field = None;
             effects.push(UiEffect::SetFocusable(false));
             self.dirty = true;
             return effects;
         }
-        if ch == '\x08' {
-            self.edit_buffer.pop();
-            self.dirty = true;
-            return effects;
-        }
-        if ch.is_control() {
-            return effects;
-        }
-        if field == FieldId::LookCode {
-            if ch.is_ascii_graphic() && self.edit_buffer.len() < 400 {
-                self.edit_buffer.push(ch);
-                self.dirty = true;
+        match ch {
+            '\x08' => self.edit.backspace(),
+            '\x7f' => self.edit.backspace_word(),
+            // Ctrl+A, C, V, X
+            '\x01' => self.edit.select_all(),
+            '\x16' => return vec![UiEffect::PasteText],
+            '\x03' | '\x18' => {
+                let text = self.edit.selected_text();
+                if !text.is_empty() {
+                    let hash = if is_color(field) && text.len() == 6 { "#" } else { "" };
+                    effects.push(UiEffect::CopyText(format!("{hash}{text}")));
+                    if ch == '\x18' {
+                        self.edit.insert("");
+                    }
+                }
             }
-            return effects;
+            c if !self.field_takes(field, c) => return effects,
+            c => self.type_char(field, c),
         }
-        let allowed = match field {
-            FieldId::TextColor | FieldId::AccentColor | FieldId::ToneColor => {
-                (ch.is_ascii_hexdigit() || ch == '#') && self.edit_buffer.len() < 7
-            }
-            FieldId::AnimSpeed | FieldId::LyricsTransSpeed => {
-                (ch.is_ascii_digit() || ch == '.') && self.edit_buffer.len() < 6
-            }
-            FieldId::LyricsOffset | FieldId::LyricsBtOffset => {
-                (ch.is_ascii_digit() || ch == '.' || ch == '-' || ch == '+')
-                    && self.edit_buffer.len() < 6
-            }
-            _ => ch.is_ascii_digit() && self.edit_buffer.len() < 5,
-        };
-        if allowed {
-            self.edit_buffer.push(ch);
-            self.dirty = true;
-        }
+        self.edited(field);
         effects
+    }
+
+    /// Whether `ch` may be typed in this box now.
+    fn field_takes(&self, field: FieldId, ch: char) -> bool {
+        let kept = self.edit.kept_chars();
+        match field {
+            FieldId::LookCode => ch.is_ascii_graphic() && kept < 400,
+            FieldId::FontSearch => !ch.is_control() && kept < 40,
+            f if is_color(f) => ch.is_ascii_hexdigit() && kept < 6,
+            FieldId::AnimSpeed | FieldId::LyricsTransSpeed => (ch.is_ascii_digit() || ch == '.') && kept < 6,
+            FieldId::LyricsOffset | FieldId::LyricsBtOffset => {
+                (ch.is_ascii_digit() || matches!(ch, '.' | '-' | '+')) && kept < 6
+            }
+            _ => ch.is_ascii_digit() && kept < 5,
+        }
+    }
+
+    fn type_char(&mut self, field: FieldId, ch: char) {
+        let ch = if is_color(field) { ch.to_ascii_uppercase() } else { ch };
+        self.edit.insert(ch.encode_utf8(&mut [0; 4]));
+    }
+
+    /// The typed text changed: a whole colour code and a font's name show at once.
+    fn edited(&mut self, field: FieldId) {
+        self.edit_at = Instant::now();
+        self.dirty = true;
+        if is_color(field) && self.edit.text().len() == 6 {
+            if let Some(hex) = studio::normalize_hex(self.edit.text()) {
+                *self.color_mut(field) = hex;
+            }
+        } else if let (FieldId::FontSearch, Some(f)) = (field, &mut self.fonts) {
+            f.search(self.edit.text());
+        }
+    }
+
+    /// An arrow, Home, End or Delete. Whether a box took it.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub fn on_edit_key(&mut self, key: EditKey, shift: bool, ctrl: bool) -> bool {
+        let Some(field) = self.focused_field else {
+            return false;
+        };
+        self.edit.key(key, shift, ctrl);
+        if key == EditKey::Delete {
+            self.edited(field);
+        }
+        self.edit_at = Instant::now();
+        self.dirty = true;
+        true
+    }
+
+    /// Text pasted in the box being typed in. A colour may come as `#40A1FF`, `rgb(64, 161, 255)`
+    /// or `hsl(209, 100%, 63%)`.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub fn paste_text(&mut self, text: &str) {
+        let Some(field) = self.focused_field else {
+            return;
+        };
+        if is_color(field) {
+            let Some(hex) = studio::parse_color(text) else {
+                return;
+            };
+            self.edit = TextEdit::selected(hex[1..].to_ascii_uppercase());
+        } else {
+            for c in text.trim().chars() {
+                if self.field_takes(field, c) {
+                    self.type_char(field, c);
+                }
+            }
+        }
+        self.edited(field);
+    }
+
+    /// The character boundary nearest to `x` in the box being typed in.
+    fn edit_char_at(&self, x: f32) -> usize {
+        let dist = |s: &f32| (s - x).abs();
+        let near = self.edit_stops.iter().enumerate().min_by(|a, b| dist(a.1).total_cmp(&dist(b.1)));
+        near.map_or(0, |(i, _)| i)
+    }
+
+    /// A press in the box already being typed in: puts the cursor there, twice quickly selects all.
+    fn edit_press(&mut self, x: f32) {
+        if self.edit_at.elapsed() < std::time::Duration::from_millis(400) {
+            self.edit.select_all();
+        } else {
+            self.edit.go_to_char(self.edit_char_at(x), false);
+            self.edit_drag = true;
+        }
+    }
+
+    fn color_mut(&mut self, field: FieldId) -> &mut String {
+        match field {
+            FieldId::AccentColor => &mut self.config.accent_color,
+            FieldId::ToneColor => &mut self.config.tone_color,
+            _ => &mut self.config.text_color,
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3622,6 +3776,13 @@ impl UiState {
                 self.config.scale = (val.round() / 100.0).clamp(0.85, 1.25);
             }
             SliderId::TextHue | SliderId::AccentHue | SliderId::ToneHue => self.apply_hue(id, val),
+            SliderId::Shade => self.apply_shade(),
+            SliderId::FontScroll => {
+                let y = self.mouse_y;
+                if let Some(f) = &mut self.fonts {
+                    f.scroll_to((y - f.rect.y) / f.rect.h.max(1.0));
+                }
+            }
             SliderId::ArtStrength => {
                 self.config.art_strength = (val.round() / 100.0).clamp(0.0, 2.0);
             }
@@ -3668,6 +3829,7 @@ impl UiState {
             FieldId::AccentColor => self.config.accent_color.to_ascii_uppercase(),
             FieldId::ToneColor => self.config.tone_color.to_ascii_uppercase(),
             FieldId::LookCode => String::new(),
+            FieldId::FontSearch => self.fonts.as_ref().map_or(String::new(), |f| f.query.clone()),
             FieldId::ArtStrength => {
                 format!("{}", (self.config.art_strength * 100.0).round() as u32)
             }
@@ -3684,7 +3846,7 @@ impl UiState {
         let Some(field) = self.focused_field.take() else {
             return;
         };
-        let raw = self.edit_buffer.trim().to_string();
+        let raw = self.edit.text().trim().to_string();
         let mut changed = true;
 
         match field {
@@ -3791,7 +3953,7 @@ impl UiState {
                 }
             }
             // Used when pasted or on Enter only
-            FieldId::LookCode => changed = false,
+            FieldId::LookCode | FieldId::FontSearch => changed = false,
             FieldId::ArtStrength => {
                 if let Ok(v) = raw.parse::<f32>() {
                     self.config.art_strength = (v / 100.0).clamp(0.0, 2.0);
@@ -3813,12 +3975,12 @@ impl UiState {
                     changed = false;
                 }
             }
-            FieldId::TextColor | FieldId::AccentColor | FieldId::ToneColor => match studio::normalize_hex(&raw) {
-                Some(hex) if field == FieldId::TextColor => self.config.text_color = hex,
-                Some(hex) if field == FieldId::ToneColor => self.config.tone_color = hex,
-                Some(hex) => self.config.accent_color = hex,
-                None => changed = false,
-            },
+            // Half a code changes nothing: the last whole one stays.
+            FieldId::TextColor | FieldId::AccentColor | FieldId::ToneColor => {
+                if let Some(hex) = studio::normalize_hex(&raw) {
+                    *self.color_mut(field) = hex;
+                }
+            }
         }
         if changed {
             effects.push(UiEffect::SaveConfig);
@@ -3950,17 +4112,24 @@ impl UiState {
         }
 
         let accent = Rgba::from_hex(&self.config.accent_color, 1.0);
-        let crisp = self.config.font_sharpness == "crisp";
+        let crisp = self.config.font_sharpness != "smooth";
         let family = self.config.font_family.clone();
         let fscale = self.config.font_scale.clamp(0.85, 1.35);
         let base_w = self.config.font_weight.clamp(400, 700);
 
-        r.set_ink(
-            studio::normalize_hex(&self.config.text_color)
-                .map_or(Rgba::new(1.0, 1.0, 1.0, 1.0), |hex| Rgba::from_hex(&hex, 1.0)),
-        );
-        r.set_tone(self.glass_tone(), self.config.art_strength.clamp(0.0, 2.0));
-        r.begin_frame(&self.config.font_sharpness);
+        let ink = studio::normalize_hex(&self.config.text_color)
+            .map_or(Rgba::new(1.0, 1.0, 1.0, 1.0), |hex| Rgba::from_hex(&hex, 1.0));
+        let tone = self.glass_tone();
+        // Text nearly the colour of its glass is lost in it (0 = reads well, 1 = the same colour):
+        // it turns paler, keeping its hue, and gets the rim.
+        let contrast = tone.map_or(f32::MAX, |t| t.contrast(ink));
+        let lost = if crisp { ((2.4 - contrast) / 0.8).clamp(0.0, 1.0) } else { 0.0 };
+        r.set_ink(ink.paler(0.65 * lost));
+        r.set_tone(tone, self.config.art_strength.clamp(0.0, 2.0));
+        r.begin_frame(if lost > 0.0 { "glow" } else { &self.config.font_sharpness });
+        if !self.show_studio() {
+            (self.fonts, self.shades_open) = (None, None);
+        }
 
         let cx = self.capsule_rect.x;
         let cy = self.capsule_rect.y;
@@ -4133,7 +4302,7 @@ impl UiState {
         };
         self.apply_panel(r);
         r.end_frame_dirty(true, dx, dy, dw, dh);
-        self.dirty = std::mem::take(&mut self.bar_room_changed);
+        self.dirty = std::mem::take(&mut self.draw_again);
         self.bar_dirty = false;
     }
 
@@ -6140,7 +6309,7 @@ impl UiState {
         if room != self.bar_island_room {
             // The Island takes its new width in the next frame.
             self.bar_island_room = room;
-            self.bar_room_changed = true;
+            self.draw_again = true;
         }
 
         // The window in front: app icon + title, right of those pills, ending well before the
@@ -6225,7 +6394,7 @@ impl UiState {
             let base = |hs: &mut std::collections::hash_map::DefaultHasher| {
                 fix_sig.hash(hs);
                 (show_clock, show_bat, show_sys).hash(hs);
-                (&self.config.text_color, self.ctrl_passthrough).hash(hs);
+                (r.ink(Rgba::new(1.0, 1.0, 1.0, 1.0)).rgb_key(), self.ctrl_passthrough, r.text_edge).hash(hs);
                 for v in [bar.x, bar.y, bar.w, bar.h] {
                     v.to_bits().hash(hs);
                 }
@@ -6469,7 +6638,8 @@ impl UiState {
                 pill(r, tray_x, tray_pw);
                 let cx = tray_x + tray_pw * 0.5;
                 let col = r.ink(Rgba::new(1.0, 1.0, 1.0, 0.92));
-                r.draw_polyline(&[(cx - 4.5, mid_y - 2.0), (cx, mid_y + 2.5), (cx + 4.5, mid_y - 2.0)], 1.8, col);
+                let chevron = [(cx - 4.5, mid_y - 2.0), (cx, mid_y + 2.5), (cx + 4.5, mid_y - 2.0)];
+                r.draw_with_glow(col, |r| r.draw_polyline(&chevron, 1.8, col));
                 if tray_a < 0.995 {
                     r.pop_layer();
                 }
@@ -6481,7 +6651,7 @@ impl UiState {
                 }
                 pill(r, bin_x, bin_pw);
                 let cx0 = bin_x + ((bin_pw - (14.0 + 6.0 + bin_tw)) * 0.5).max(0.0);
-                draw_trash_icon(r, cx0 + 7.0, mid_y, Rgba::new(1.0, 1.0, 1.0, 0.92));
+                r.draw_with_glow(white, |r| draw_trash_icon(r, cx0 + 7.0, mid_y, Rgba::new(1.0, 1.0, 1.0, 0.92)));
                 draw_pill_text(r, &bin_txt, cx0 + 20.0, y, bin_tw + 4.0, h, family, b_sz, fw, white, TextAlign::Left);
                 if bin_a < 0.995 {
                     r.pop_layer();
@@ -6508,7 +6678,7 @@ impl UiState {
                 } else {
                     Rgba::new(1.0, 1.0, 1.0, 0.40)
                 };
-                draw_bt_icon(r, cx0 + 5.0, mid_y, 0.85, icol);
+                r.draw_with_glow(icol, |r| draw_bt_icon(r, cx0 + 5.0, mid_y, 0.85, icol));
                 if let Some(t) = bt_txt.as_deref() {
                     draw_pill_text(r, t, cx0 + 16.0, y, bt_tw + 4.0, h, family, b_sz, fw, white, TextAlign::Left);
                 }
@@ -6522,15 +6692,10 @@ impl UiState {
                 }
                 pill(r, x, wifi_pw);
                 let cx0 = x + ((wifi_pw - (18.0 + if wifi_tw > 0.0 { 6.0 + wifi_tw } else { 0.0 })) * 0.5).max(0.0);
-                draw_wifi_icon(
-                    r,
-                    cx0 + 9.0,
-                    mid_y + 6.3,
-                    0.85,
-                    wifi_bars_n,
-                    Rgba::new(1.0, 1.0, 1.0, 0.95),
-                    Rgba::new(1.0, 1.0, 1.0, 0.28),
-                );
+                let off = Rgba::new(1.0, 1.0, 1.0, 0.28);
+                r.draw_with_glow(white, |r| {
+                    draw_wifi_icon(r, cx0 + 9.0, mid_y + 6.3, 0.85, wifi_bars_n, white.with_alpha(0.95), off);
+                });
                 if let Some(t) = ssid_txt.as_deref() {
                     draw_pill_text(r, t, cx0 + 24.0, y, wifi_tw + 4.0, h, family, b_sz, fw, white, TextAlign::Left);
                 }
@@ -6550,8 +6715,8 @@ impl UiState {
                 let tw = r.measure_text_width(&txt, family, b_sz, fw);
                 let icon_w = 20.0;
                 let ix = x + ((bat_pw - (icon_w + 5.0 + tw)) * 0.5).max(0.0);
-                draw_battery_icon(r, ix, mid_y, 1.0, bat);
                 let col = bat.color();
+                r.draw_with_glow(col, |r| draw_battery_icon(r, ix, mid_y, 1.0, bat));
                 draw_pill_text(
                     r,
                     &txt,
@@ -6643,6 +6808,11 @@ impl UiState {
         self.rem_unfocus(&mut effects);
         if self.wifi_pw_focused {
             self.wifi_pw_focused = false;
+            effects.push(UiEffect::SetFocusable(false));
+            self.dirty = true;
+        }
+        if self.focused_field.is_some() {
+            self.commit_focused_field(&mut effects);
             effects.push(UiEffect::SetFocusable(false));
             self.dirty = true;
         }
@@ -7896,7 +8066,7 @@ impl UiState {
         let n = self.bar_data.bin_items;
         let size = fmt_bytes(self.bar_data.bin_bytes);
         let (title, items, size_lbl, open, empty, confirm) = match lang {
-            Lang::Vi => ("Thùng rác", format!("{n} mục"), format!("Dung lượng: {size}"), "Mở thùng rác", "Dọn sạch", "Xoá vĩnh viễn?"),
+            Lang::Vi => ("Thùng rác", format!("{n} mục"), format!("Dung lượng: {size}"), "Mở thùng rác", "Dọn sạch", "Xóa vĩnh viễn?"),
             Lang::Zh => ("回收站", format!("{n} 个项目"), format!("占用空间：{size}"), "打开回收站", "清空", "确认清空？"),
             Lang::En => (
                 "Recycle Bin",
@@ -8369,7 +8539,7 @@ impl UiState {
         live: bool,
     ) {
         let (title, sub, more) = match lang {
-            Lang::Vi => ("Ngôn ngữ bàn phím", "Win + Space để chuyển nhanh", "Cài đặt bàn phím khác"),
+            Lang::Vi => ("Ngôn ngữ bàn phím", "Nhấn Win + Space để chuyển nhanh", "Cài đặt bàn phím"),
             Lang::Zh => ("键盘语言", "按 Win + 空格键 快速切换", "更多键盘设置"),
             Lang::En => ("Keyboard Language", "Win + Space to switch", "More keyboard settings"),
         };
@@ -8741,7 +8911,7 @@ impl UiState {
     ) {
         let n = self.tray_items.len();
         let (title, sub, empty) = match lang {
-            Lang::Vi => ("Khay hệ thống", format!("{n} biểu tượng"), "Chưa có biểu tượng nào"),
+            Lang::Vi => ("Biểu tượng ẩn", format!("{n} biểu tượng"), "Chưa có biểu tượng nào"),
             Lang::Zh => ("系统托盘", format!("{n} 个图标"), "暂无图标"),
             Lang::En => ("System tray", format!("{n} icons"), "No icons yet"),
         };
@@ -11537,13 +11707,14 @@ fn draw_pill_text(
 ) {
     let k = r.px_scale();
     let py = (y.round() * k).round() / k;
-    if r.text_shadow && !r.ink(col).is_dark() {
+    if r.text_edge == TextEdge::Shadow && !r.ink(col).is_dark() {
         let near = Rgba::new(0.0, 0.0, 0.0, 0.50 * col.a);
         let far = Rgba::new(0.0, 0.0, 0.0, 0.22 * col.a);
         r.draw_text_line(text, x, py + 2.0 / k, w, h, family, size, weight, far, align, false);
         r.draw_text_line(text, x, py + 1.0 / k, w, h, family, size, weight, near, align, false);
     }
-    r.draw_text_line(text, x, py, w, h, family, size, weight, col, align, false);
+    let glow = r.text_edge == TextEdge::Glow;
+    r.draw_text_line(text, x, py, w, h, family, size, weight, col, align, glow);
 }
 
 /// Draws a clock string with every digit in a fixed-width cell (no jitter as seconds tick),

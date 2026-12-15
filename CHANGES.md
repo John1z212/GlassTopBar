@@ -4,6 +4,19 @@ GlassTopBar is a modified version of [Rustamic (Dynamic Rust)](https://github.co
 
 The original commits are still in the history of this repository, so `git diff 86d4586` shows every line that changed.
 
+## 1.1.0, 16 December 2026
+
+New:
+
+- Every colour can be picked from a colour plane, next to the ready-made dots and the hue strip.
+- The app can use any font installed on the PC, picked from a searchable list.
+- Text has a third style, a soft glow. When the text and the glass are nearly the same colour, the text turns paler and gets the glow so it stays readable.
+
+Changed:
+
+- Text boxes in Settings work like normal ones: cursor, selection, arrow keys, copy and paste. Colours can be pasted as a hex code, `rgb()` or `hsl()`.
+- The Vietnamese texts were rewritten to be shorter and clearer.
+
 ## 1.0.0, 16 December 2026
 
 New:

@@ -11,6 +11,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use crate::system::SystemController;
+use crate::textedit::EditKey;
 use crate::topbar;
 use crate::tray::{TrayIcon, CMD_OPEN_STUDIO, CMD_QUIT, CMD_TOGGLE_VISIBLE};
 use crate::ui::{RectF, SystemHudKind, UiEffect, UiState, BOTTOM_PAD, CANVAS_H, CANVAS_W};
@@ -40,8 +41,8 @@ use windows::Win32::UI::Input::{
     RegisterRawInputDevices, RAWINPUTDEVICE, RIDEV_INPUTSINK, RIDEV_REMOVE,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, GetKeyState, ReleaseCapture, SetCapture, VK_CAPITAL, VK_CONTROL, VK_NUMLOCK,
-    VK_SHIFT,
+    GetAsyncKeyState, GetKeyState, ReleaseCapture, SetCapture, VIRTUAL_KEY, VK_CAPITAL, VK_CONTROL,
+    VK_DELETE, VK_END, VK_HOME, VK_LEFT, VK_NUMLOCK, VK_RIGHT, VK_SHIFT,
 };
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -56,7 +57,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSENDCHANGING,
     SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
     WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR, WM_COMMAND,
-    WM_DESTROY, WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES, WM_INPUT,
+    WM_DESTROY, WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES, WM_INPUT, WM_KEYDOWN,
     WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_POWERBROADCAST, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER,
     WM_WINDOWPOSCHANGED, WNDCLASSEXW, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
@@ -1474,6 +1475,14 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
                     ctx.ui.look_copied();
                 }
             }
+            UiEffect::CopyText(text) => {
+                crate::clipboard_win::set_text(ctx.hwnd, &text);
+            }
+            UiEffect::PasteText => {
+                if let Some(text) = crate::clipboard_win::get_text(ctx.hwnd) {
+                    ctx.ui.paste_text(&text);
+                }
+            }
             UiEffect::PasteLook => {
                 let text = crate::clipboard_win::get_text(ctx.hwnd);
                 let eff = ctx.ui.paste_look(text.as_deref());
@@ -1881,6 +1890,25 @@ unsafe extern "system" fn wnd_proc(
                         sync_timers(ctx);
                     }
                 });
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_KEYDOWN => {
+            let key = match VIRTUAL_KEY(wparam.0 as u16) {
+                VK_LEFT => Some(EditKey::Left),
+                VK_RIGHT => Some(EditKey::Right),
+                VK_HOME => Some(EditKey::Home),
+                VK_END => Some(EditKey::End),
+                VK_DELETE => Some(EditKey::Delete),
+                _ => None,
+            };
+            let down = |vk: VIRTUAL_KEY| unsafe { GetKeyState(vk.0 as i32) } < 0;
+            let mut taken = false;
+            if let Some(key) = key {
+                with_ctx(|ctx| taken = ctx.ui.on_edit_key(key, down(VK_SHIFT), down(VK_CONTROL)));
+            }
+            if taken {
+                return LRESULT(0);
             }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }

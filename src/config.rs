@@ -118,10 +118,10 @@ pub struct AppConfig {
     pub animation_speed: f32,       // 0.3..2.0 (1.0 = normal, >1 = snappier)
     pub reduce_motion: bool,        // disable spring animations
     pub memory_mode: String,        // "ultra-low" | "balanced" | "performance"
-    pub font_family: String,        // "Segoe UI Variable Text" | "Inter" | custom
+    pub font_family: String,        // any installed font | "Inter" | "Plus Jakarta Sans"
     pub font_scale: f32,            // 0.85..1.35
     pub font_weight: u16,           // 400..700
-    pub font_sharpness: String,     // "crisp" = with a text shadow | "smooth" = without
+    pub font_sharpness: String,     // around text: "crisp" = a shadow | "glow" = a soft rim | "smooth" = nothing
     pub fullscreen_auto_hide: bool, // auto-hide when a fullscreen game or video is active
     pub ghost_mode: bool,           // exclude Island from screenshots / screen capture
     pub show_privacy_dots: bool,    // show green (camera) / orange (mic) privacy dots
