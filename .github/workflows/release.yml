@@ -35,7 +35,11 @@ jobs:
           Copy-Item "target\release\dynamic-rust.exe" "GlassTopBar-$($env:GITHUB_REF_NAME)-windows-x64.exe"
 
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          name: GlassTopBar ${{ github.ref_name }}
-          files: GlassTopBar-*-windows-x64.exe
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $notes = "Download the .exe, put it in its own folder and run it. See the README for what the app does and what it changes on your PC."
+          gh release create $tag "GlassTopBar-$tag-windows-x64.exe" --verify-tag --title "GlassTopBar $tag" --notes $notes
+          exit $LASTEXITCODE
