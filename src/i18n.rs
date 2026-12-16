@@ -27,6 +27,8 @@ pub struct Strings {
     pub source_media: &'static str,
     pub source_fallback: &'static str,
     pub now_playing: &'static str,
+    /// Middle of the Top Bar while there is no song
+    pub nothing_playing: &'static str,
     pub ready_title: &'static str,
     pub playing_windows: &'static str,
     pub ready_sub: &'static str,
@@ -241,6 +243,7 @@ const EN: Strings = Strings {
     source_media: "MEDIA",
     source_fallback: "YOUTUBE / MEDIA",
     now_playing: "Now Playing",
+    nothing_playing: "Nothing playing",
     ready_title: "Ready for Music",
     playing_windows: "Playing on Windows",
     ready_sub: "Open YouTube, Spotify, or Edge to auto-connect",
@@ -460,6 +463,7 @@ const VI: Strings = Strings {
     source_media: "NHẠC",
     source_fallback: "YOUTUBE / NHẠC",
     now_playing: "Đang phát",
+    nothing_playing: "Chưa phát nhạc",
     ready_title: "Sẵn sàng phát nhạc",
     playing_windows: "Đang phát trên Windows",
     ready_sub: "Mở YouTube, Spotify hoặc Edge để bắt đầu",
@@ -679,6 +683,7 @@ const ZH: Strings = Strings {
     source_media: "媒体",
     source_fallback: "YOUTUBE / 媒体",
     now_playing: "正在播放",
+    nothing_playing: "未在播放",
     ready_title: "等待播放音乐",
     playing_windows: "正在 Windows 上播放",
     ready_sub: "打开 YouTube、Spotify 或 Edge 自动连接",
@@ -999,9 +1004,9 @@ pub fn hover_delay_sub(lang: Lang, ms: u32) -> String {
 
 pub fn island_scale_sub(lang: Lang, pct: f32) -> String {
     match lang {
-        Lang::En => format!("Crisp Direct2D vector zoom ({pct:.0}%)"),
-        Lang::Vi => format!("Phóng to, thu nhỏ ({pct:.0}%)"),
-        Lang::Zh => format!("矢量清晰缩放 ({pct:.0}%)"),
+        Lang::En => format!("Size of the popups, not the bar ({pct:.0}%)"),
+        Lang::Vi => format!("Cỡ các popup, thanh trên giữ nguyên ({pct:.0}%)"),
+        Lang::Zh => format!("弹出面板的大小，不影响顶栏 ({pct:.0}%)"),
     }
 }
 

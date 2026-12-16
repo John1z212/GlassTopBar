@@ -40,6 +40,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $tag = $env:GITHUB_REF_NAME
-          $notes = "Download the .exe, put it in its own folder and run it. See the README for what the app does and what it changes on your PC."
-          gh release create $tag "GlassTopBar-$tag-windows-x64.exe" --verify-tag --title "GlassTopBar $tag" --notes $notes
+          $file = "GlassTopBar-$tag-windows-x64.exe"
+          $hash = (Get-FileHash $file).Hash.ToLower()
+          $notes = "Download the .exe, put it in its own folder and run it. If Windows shows a SmartScreen warning, click More info, then Run anyway.`n`nWhat is new: [CHANGES.md](https://github.com/$($env:GITHUB_REPOSITORY)/blob/$tag/CHANGES.md)`n`nSHA-256: ``$hash``"
+          gh release create $tag $file --verify-tag --title "GlassTopBar $tag" --notes $notes
           exit $LASTEXITCODE

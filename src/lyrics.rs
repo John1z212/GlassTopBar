@@ -1,24 +1,19 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
-#[cfg(target_os = "windows")]
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
-#[cfg(target_os = "windows")]
 use windows::core::{w, PCWSTR};
-#[cfg(target_os = "windows")]
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-#[cfg(target_os = "windows")]
 use windows::Win32::Networking::WinHttp::{
     WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable,
     WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
     WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE,
     WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_RETRY_AFTER, WINHTTP_QUERY_STATUS_CODE,
 };
-#[cfg(target_os = "windows")]
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -172,7 +167,6 @@ struct LrcLibRecord {
     instrumental: bool,
 }
 
-#[cfg(target_os = "windows")]
 fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
@@ -1532,31 +1526,7 @@ fn fnv1a_64(s: &str) -> u64 {
 
 impl LyricsDiskCache {
     fn default_dir() -> PathBuf {
-        #[cfg(target_os = "windows")]
-        {
-            crate::config::data_dir().join("lyrics_cache")
-        }
-        #[cfg(target_os = "macos")]
-        {
-            let base = std::env::var("HOME")
-                .map(|h| PathBuf::from(h).join("Library").join("Caches"))
-                .unwrap_or_else(|_| PathBuf::from("/tmp"));
-            base.join("Rustamic").join("lyrics_cache")
-        }
-        #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
-        {
-            let base = std::env::var("XDG_CACHE_HOME")
-                .ok()
-                .filter(|v| !v.trim().is_empty())
-                .map(PathBuf::from)
-                .or_else(|| {
-                    std::env::var("HOME")
-                        .ok()
-                        .map(|h| PathBuf::from(h).join(".cache"))
-                })
-                .unwrap_or_else(|| PathBuf::from("/tmp"));
-            base.join("rustamic").join("lyrics_cache")
-        }
+        crate::config::data_dir().join("lyrics_cache")
     }
 
     fn new(dir: PathBuf, ttl_found: u64, ttl_none: u64) -> Self {
@@ -1717,13 +1687,11 @@ impl LyricsDiskCache {
 // Reuses one WinHTTP session + per-host HTTPS keep-alive connections across fallback queries
 // (eliminates redundant TCP/TLS handshakes while keeping ZERO third-party HTTP/TLS crates!).
 
-#[cfg(target_os = "windows")]
 pub(crate) struct WinHttpClient {
     session: *mut c_void,
     conns: HashMap<&'static str, *mut c_void>,
 }
 
-#[cfg(target_os = "windows")]
 impl WinHttpClient {
     pub(crate) fn new() -> Self {
         let session = unsafe {
@@ -1944,7 +1912,6 @@ impl WinHttpClient {
     }
 }
 
-#[cfg(target_os = "windows")]
 impl Drop for WinHttpClient {
     fn drop(&mut self) {
         unsafe {
@@ -1957,97 +1924,6 @@ impl Drop for WinHttpClient {
                 let _ = WinHttpCloseHandle(self.session);
             }
         }
-    }
-}
-
-#[cfg(not(target_os = "windows"))]
-struct WinHttpClient;
-
-#[cfg(not(target_os = "windows"))]
-impl WinHttpClient {
-    fn new() -> Self {
-        Self
-    }
-
-    fn get(
-        &mut self,
-        host: &'static str,
-        path_and_query: &str,
-        extra_headers: &str,
-    ) -> Result<(u32, String), ()> {
-        self.request_method(host, false, path_and_query, extra_headers, &[])
-    }
-
-    fn post(
-        &mut self,
-        host: &'static str,
-        path_and_query: &str,
-        extra_headers: &str,
-        body: &[u8],
-    ) -> Result<(u32, String), ()> {
-        self.request_method(host, true, path_and_query, extra_headers, body)
-    }
-
-    fn request_method(
-        &mut self,
-        host: &'static str,
-        is_post: bool,
-        path_and_query: &str,
-        extra_headers: &str,
-        req_body: &[u8],
-    ) -> Result<(u32, String), ()> {
-        let url = format!("https://{host}{path_and_query}");
-        for attempt in 0..3 {
-            let mut cmd = std::process::Command::new("curl");
-            cmd.args([
-                "-sS",
-                "--compressed",
-                "--connect-timeout",
-                "3",
-                "--max-time",
-                "5",
-                "--max-filesize",
-                "786432",
-                "-A",
-                "GlassTopBar/1.0",
-                "-w",
-                "\n%{http_code}",
-            ]);
-            if is_post {
-                cmd.arg("-X").arg("POST");
-                if let Ok(body_str) = std::str::from_utf8(req_body) {
-                    cmd.arg("--data-raw").arg(body_str);
-                }
-            }
-            for line in extra_headers.lines() {
-                let trimmed = line.trim();
-                if !trimmed.is_empty() {
-                    cmd.arg("-H").arg(trimmed);
-                }
-            }
-            cmd.arg(&url);
-            let output = match cmd.output() {
-                Ok(out) if out.status.success() => out,
-                _ => {
-                    if attempt >= 1 {
-                        return Err(());
-                    }
-                    continue;
-                }
-            };
-            let raw = String::from_utf8_lossy(&output.stdout);
-            let Some((body, code_str)) = raw.rsplit_once('\n') else {
-                return Err(());
-            };
-            let status: u32 = code_str.trim().parse().unwrap_or(0);
-            let retryable = status == 429 || matches!(status, 502..=504);
-            if retryable && attempt < 2 {
-                std::thread::sleep(std::time::Duration::from_secs(1));
-                continue;
-            }
-            return Ok((status, body.to_string()));
-        }
-        Err(())
     }
 }
 
@@ -3457,7 +3333,6 @@ fn pick_best_from_search(
     (lines, dur, true)
 }
 
-#[cfg(target_os = "windows")]
 pub fn start_lyrics_service(hwnd_raw: isize, msg_id: u32) -> LyricsController {
     start_lyrics_service_inner(Arc::new(move || unsafe {
         let _ = PostMessageW(
@@ -3467,11 +3342,6 @@ pub fn start_lyrics_service(hwnd_raw: isize, msg_id: u32) -> LyricsController {
             LPARAM(0),
         );
     }))
-}
-
-#[cfg(not(target_os = "windows"))]
-pub fn start_lyrics_service(wake: Arc<dyn Fn() + Send + Sync>) -> LyricsController {
-    start_lyrics_service_inner(wake)
 }
 
 fn start_lyrics_service_inner(wake_ui: Arc<dyn Fn() + Send + Sync>) -> LyricsController {

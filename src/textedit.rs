@@ -9,7 +9,6 @@ pub struct TextEdit {
 }
 
 /// A key that moves the cursor or deletes ahead of it (the rest comes in as characters).
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum EditKey {
     Left,

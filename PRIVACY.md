@@ -15,7 +15,7 @@ GlassTopBar ("the app") is a Windows desktop utility that shows a glass bar and 
 When **Live Synced Lyrics** is enabled (you can turn it off at any time in **Settings → Music**; with **Find Missing Covers** off as well, the app works 100% offline), the app sends read-only HTTPS requests to public lyrics databases ([LRCLIB](https://lrclib.net) and NetEase Cloud Music fallback) containing **only** the currently playing track's title, artist, album name, and duration so it can display time-synced lyrics. For YouTube / YouTube Music Official MVs, the app also performs a privacy-preserving k-anonymity lookup against [SponsorBlock](https://sponsor.ajay.app) sending **only** the first 4 hex characters of the SHA-256 hash of the video ID so non-music MV intros stay in sync. No personal data, user identifiers, cookies, or browsing history are sent, and cached lyric files are stored only locally inside the app's own cache folder. Live Synced Lyrics is disabled for Apple Music.
 
 ## Optional cover lookup
-When **Find Missing Covers** is enabled (Windows; you can turn it off in **Settings → Music**) and Spotify provides no cover for a song, the app searches NetEase Cloud Music, then the Apple iTunes catalogue, for it, sending **only** the title and artist, and downloads the picture. It is kept in memory only.
+When **Find Missing Covers** is enabled (you can turn it off in **Settings → Music**) and Spotify provides no cover for a song, the app searches NetEase Cloud Music, then the Apple iTunes catalogue, for it, sending **only** the title and artist, and downloads the picture. It is kept in memory only.
 
 ## Information processed locally
 To provide its features, the app reads the following on your device only. None of it ever leaves your computer:

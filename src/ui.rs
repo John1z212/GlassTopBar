@@ -51,7 +51,6 @@ pub enum StudioTab {
     Perf,
 }
 
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 #[derive(Clone, Debug)]
 pub enum SystemHudKind {
     CapsLock(bool),
@@ -1009,6 +1008,10 @@ impl UiState {
                     h: (cap.y + cap.h).max(16.0),
                 }
             }
+        } else if self.bar_mode {
+            // Up to the screen edge, where a cursor pushed to the top ends up.
+            let cap = self.capsule_rect;
+            RectF { y: 0.0, h: cap.y + cap.h, ..cap }
         } else {
             self.capsule_rect
         }
@@ -1151,7 +1154,6 @@ impl UiState {
         self.dirty = true;
     }
 
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub fn on_files_dropped(&mut self, paths: Vec<String>) -> Vec<UiEffect> {
         let mut valid_count = 0usize;
         let mut changed = false;
@@ -1248,6 +1250,21 @@ impl UiState {
         } else {
             1.0
         }
+    }
+
+    /// Size of the collapsed pill. Inside the Top Bar it stays that of the pills beside it: "Island
+    /// Scale" is for what opens, and the bar's height is fixed.
+    fn pill_scale(&self) -> f32 {
+        if self.bar_mode {
+            1.0
+        } else {
+            self.config.scale.clamp(0.85, 1.25)
+        }
+    }
+
+    /// What plays is shown in the collapsed pill; the Top Bar says so when nothing does.
+    fn shows_media(&self) -> bool {
+        self.config.show_media_in_idle && (self.media.has_session || self.bar_mode)
     }
 
     fn compact_pill_h(&self, scale: f32) -> f32 {
@@ -1623,7 +1640,7 @@ impl UiState {
                 && now.duration_since(self.lyric_line_started_at).as_secs_f32() > 0.65
                 && self.lyric_scroll_px < self.lyric_overflow_px
             {
-                let s = self.config.scale.clamp(0.85, 1.25);
+                let s = self.pill_scale();
                 self.lyric_scroll_px =
                     (self.lyric_scroll_px + dt * 32.0 * s).min(self.lyric_overflow_px);
                 self.dirty = true;
@@ -1637,9 +1654,7 @@ impl UiState {
             // Keep Studio at crisp 1.0x so controls never shrink or clip
             (536.0, 412.0, 26.0)
         } else if self.show_now_playing() {
-            // Windows: room for the power buttons
-            let base_w = if cfg!(target_os = "windows") { 504.0 } else { 444.0 };
-            let w = (base_w * scale).min(CANVAS_W - 16.0);
+            let w = (504.0 * scale).min(CANVAS_W - 16.0);
             let h = match self.expanded_panel {
                 ExpandedPanel::Focus => 186.0 * scale,
                 ExpandedPanel::Shelf => {
@@ -1696,6 +1711,7 @@ impl UiState {
         } else if self.is_lyric_pill_active() {
             // Uniform Spotify-style compact column width: normal/long lyric sentences wrap into
             // 1, 2, or 3 balanced sub-lines with generous breathing room between sentences 1 / 2 / 3!
+            let scale = self.pill_scale();
             let eff_fscale = self.config.font_scale.clamp(0.85, 1.35) * scale;
             let active_lh = (12.8 * self.lyric_font_mul() * eff_fscale * 1.15).max(14.0 * scale);
             let sub_lh = (11.0 * self.lyric_font_mul() * eff_fscale * 1.15).max(12.5 * scale);
@@ -1771,7 +1787,7 @@ impl UiState {
             )
         } else {
             // idle_measured_w already includes exact `scale`!
-            let h = self.compact_pill_h(scale).round();
+            let h = self.compact_pill_h(self.pill_scale()).round();
             let max_w = if self.bar_mode { self.bar_island_room.min(420.0) } else { 420.0 };
             (self.idle_measured_w.clamp(92.0, max_w), h, h * 0.5)
         }
@@ -2083,11 +2099,10 @@ impl UiState {
         let mut effects = Vec::new();
         let now = Instant::now();
 
-        // Audio output list is shown by default each time the media popup opens
-        // (its button still hides it for that opening).
+        // The audio devices come up with the media popup, or not, as its button was last left.
         let media_open = self.show_now_playing() && self.expanded_panel == ExpandedPanel::Media;
         if media_open && !self.media_popup_was_open {
-            self.audio_picker_open = true;
+            self.audio_picker_open = self.config.show_audio_devices;
             self.picker_scroll_y = 0.0;
             effects.push(UiEffect::RefreshAudioDevices);
             effects.push(UiEffect::RefreshMic);
@@ -2944,6 +2959,8 @@ impl UiState {
                 WidgetAction::ToggleMute => effects.push(UiEffect::ToggleMute),
                 WidgetAction::ToggleAudioPicker => {
                     self.audio_picker_open = !self.audio_picker_open;
+                    self.config.show_audio_devices = self.audio_picker_open;
+                    effects.push(UiEffect::SaveConfig);
                     self.picker_scroll_y = 0.0;
                     if self.audio_picker_open {
                         effects.push(UiEffect::RefreshAudioDevices);
@@ -3608,7 +3625,6 @@ impl UiState {
     }
 
     /// An arrow, Home, End or Delete. Whether a box took it.
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub fn on_edit_key(&mut self, key: EditKey, shift: bool, ctrl: bool) -> bool {
         let Some(field) = self.focused_field else {
             return false;
@@ -3624,7 +3640,6 @@ impl UiState {
 
     /// Text pasted in the box being typed in. A colour may come as `#40A1FF`, `rgb(64, 161, 255)`
     /// or `hsl(209, 100%, 63%)`.
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub fn paste_text(&mut self, text: &str) {
         let Some(field) = self.focused_field else {
             return;
@@ -4051,6 +4066,7 @@ impl UiState {
                 self.bar_mode.hash(&mut h);
                 if self.bar_mode {
                     self.bar_island_room.to_bits().hash(&mut h);
+                    self.config.language.hash(&mut h);
                     self.media.title.hash(&mut h);
                     self.media.artist.hash(&mut h);
                 }
@@ -4169,7 +4185,7 @@ impl UiState {
         let emerge = if self.bar_mode && !self.expand_up {
             // Fully gone before the spring's slow tail (last 8 DIP), so the old pill frame never
             // lingers inside the bar while the popup settles back.
-            let pill_h = self.compact_pill_h(self.config.scale.clamp(0.85, 1.25));
+            let pill_h = self.compact_pill_h(self.pill_scale());
             let x = ((ch - pill_h - 8.0) / 28.0).clamp(0.0, 1.0);
             x * x * (3.0 - 2.0 * x)
         } else {
@@ -4364,7 +4380,7 @@ impl UiState {
     }
 
     fn update_lyric_pill_width(&mut self, r: &mut NativeRenderer) {
-        let s = self.config.scale.clamp(0.85, 1.25);
+        let s = self.pill_scale();
         let family = self.config.font_family.clone();
         let eff_fscale = self.config.font_scale.clamp(0.85, 1.35) * s;
         let active_sz = 12.8 * self.lyric_font_mul() * eff_fscale;
@@ -4694,11 +4710,11 @@ impl UiState {
     }
 
     fn update_idle_width(&mut self, r: &mut NativeRenderer) {
-        let s = self.config.scale.clamp(0.85, 1.25);
+        let s = self.pill_scale();
         let family = self.config.font_family.clone();
         let fscale = self.config.font_scale.clamp(0.85, 1.35) * s;
 
-        let has_media = self.config.show_media_in_idle && self.media.has_session;
+        let has_media = self.shows_media();
         let has_bat = self.idle_show_battery() && self.stats.has_battery;
         let has_priv = self.idle_show_privacy();
         let has_focus = self.focus_running;
@@ -4718,15 +4734,20 @@ impl UiState {
             0.0
         };
         // Top Bar: "title · artist" follows the album art + EQ (lyrics take over when available).
+        let title = if self.media.has_session {
+            self.media.title.trim()
+        } else {
+            i18n::tr(Lang::from_code(&self.config.language)).nothing_playing
+        };
+        // Room left beside the art, the EQ bars and the running focus timer (if any).
+        let others = left_w + 28.0 * s + if has_focus { 90.0 * fscale } else { 0.0 };
+        let max_w = (360.0 * s).min(self.bar_island_room.min(420.0) - others);
         let (title_str, artist_str, title_tw, title_content_w, title_w) =
-            if has_media && self.bar_mode && !self.media.title.trim().is_empty() {
+            if has_media && self.bar_mode && !title.is_empty() && max_w >= 40.0 {
                 let t_sz = 13.0 * fscale;
-                // Room left beside the art, the EQ bars and the running focus timer (if any).
-                let others = left_w + 28.0 * s + if has_focus { 90.0 * fscale } else { 0.0 };
-                let max_w = (360.0 * s).min((self.bar_island_room.min(420.0) - others).max(60.0));
-                let t = self.media.title.trim().to_string();
+                let t = title.to_string();
                 let tw = r.measure_text_width(&t, &family, t_sz, 600).ceil();
-                let artist = self.media.artist.trim();
+                let artist = if self.media.has_session { self.media.artist.trim() } else { "" };
                 let (a, content) = if artist.is_empty() {
                     (None, tw)
                 } else {
@@ -4912,12 +4933,12 @@ impl UiState {
         _base_w: u16,
         crisp: bool,
     ) {
-        let s = self.config.scale.clamp(0.85, 1.25);
+        let s = self.pill_scale();
         let eff_fscale = fscale * s;
         let mid_y = cy + ch * 0.5;
         let mid_x = cx + cw * 0.5;
 
-        let has_media = self.config.show_media_in_idle && self.media.has_session;
+        let has_media = self.shows_media();
         let has_bat = self.idle_show_battery() && self.stats.has_battery;
         let has_priv = self.idle_show_privacy();
         let has_right = self.focus_running
@@ -5462,6 +5483,9 @@ impl UiState {
             0.0
         };
         let m = &self.idle_metrics;
+        let playing_a = if self.media.has_session { 0.94 } else { 0.62 };
+        let art = self.art.as_ref().filter(|_| self.media.has_session);
+        let is_playing = self.media.has_session && self.media.is_playing;
 
         let draw_right_group = |r: &mut NativeRenderer, raw_rx: f32| {
             let mut rx = raw_rx.round();
@@ -5592,7 +5616,7 @@ impl UiState {
                         family,
                         13.0 * eff_fscale,
                         600,
-                        Rgba::new(1.0, 1.0, 1.0, 0.94 * idle_alpha),
+                        Rgba::new(1.0, 1.0, 1.0, playing_a * idle_alpha),
                         TextAlign::Left,
                         crisp,
                     );
@@ -5613,9 +5637,17 @@ impl UiState {
                     }
                 };
                 r.push_rect_clip(tx, cy, m.title_w + 1.0, ch);
+                if m.title_overflow {
+                    // A long title thins out where it is cut: at its start only while it is moved.
+                    let back = m.title_content_w + TITLE_LOOP_GAP * s - title_off;
+                    r.push_side_fade(tx, cy, m.title_w, ch, title_off.min(back));
+                }
                 line(r, tx - title_off);
                 if title_off > 0.0 {
                     line(r, tx - title_off + m.title_content_w + TITLE_LOOP_GAP * s);
+                }
+                if m.title_overflow {
+                    r.pop_layer();
                 }
                 r.pop_rect_clip();
             }
@@ -5633,8 +5665,8 @@ impl UiState {
             draw_media_group(
                 r,
                 start_x,
-                self.art.as_ref(),
-                self.media.is_playing,
+                art,
+                is_playing,
                 self.eq_phase,
             );
             draw_title(r, start_x);
@@ -5644,8 +5676,8 @@ impl UiState {
             draw_media_group(
                 r,
                 media_x,
-                self.art.as_ref(),
-                self.media.is_playing,
+                art,
+                is_playing,
                 self.eq_phase,
             );
             draw_title(r, media_x);
@@ -6190,6 +6222,7 @@ impl UiState {
         // A narrow screen (or a lot of pills): leave out the least important ones, in this order,
         // until the Island in the middle has its room.
         const ISLAND_MIN_W: f32 = 240.0;
+        const ISLAND_LEAST_W: f32 = 180.0;
         let island_cx = CANVAS_W * 0.5;
         let spare = |right_left: f32| right_left - BAR_ISLAND_GAP - (island_cx + ISLAND_MIN_W * 0.5);
 
@@ -6257,6 +6290,8 @@ impl UiState {
                 short -= w + gap;
             }
         }
+        // Bluetooth only when even the narrowest Island would not fit.
+        let bt_on = bt_on.filter(|_| short <= (ISLAND_MIN_W - ISLAND_LEAST_W) * 0.5);
         let wifi_pw = wifi_w(wifi_tw);
         let ssid_txt = ssid_txt.filter(|_| wifi_tw > 0.0);
 
@@ -6293,19 +6328,25 @@ impl UiState {
         ];
 
         // Camera / microphone dots
-        let mut left = if show_sys { sys_x[2] + sys_pw + gap } else { sys_x[0] };
         let dots = self.config.show_privacy_dots;
         let (cam_on, mic_on) = (dots && self.stats.camera_active, dots && self.stats.mic_active);
         let dots_pw = if cam_on && mic_on { h + 13.0 } else { h };
+        // On this side GPU goes first when the Island needs the room, then CPU.
+        let sys_room = island_cx - ISLAND_MIN_W * 0.5 - BAR_ISLAND_GAP
+            - if cam_on || mic_on { dots_pw + gap } else { 0.0 };
+        let sys_n = sys_x.iter().filter(|x| **x + sys_pw <= sys_room).count().max(1);
+        let sys_x = &sys_x[..if show_sys { sys_n } else { 0 }];
+        let left0 = bar.x + edge;
+        let mut left = sys_x.last().map_or(left0, |x| x + sys_pw + gap);
         let mut dots_x = None;
         if cam_on || mic_on {
             dots_x = Some(left);
             left += dots_pw + gap;
         }
-        let any_left = left > sys_x[0];
+        let any_left = left > left0;
 
         let half = (right_left - island_cx).min(island_cx - (left - gap)) - BAR_ISLAND_GAP;
-        let room = (half * 2.0).floor().clamp(220.0, CANVAS_W - 24.0);
+        let room = (half * 2.0).floor().clamp(ISLAND_LEAST_W, CANVAS_W - 24.0);
         if room != self.bar_island_room {
             // The Island takes its new width in the next frame.
             self.bar_island_room = room;
@@ -6318,7 +6359,7 @@ impl UiState {
         let title_limit = self
             .bar_island_left
             .map_or(bar.x + bar.w * 0.36, |l| l - 24.0);
-        let title_max = (title_limit - title_x).min(340.0 * fscale).floor();
+        let title_max = (title_limit - title_x).min(156.0 * fscale).floor();
         let act = self
             .active_win
             .as_ref()
@@ -6356,7 +6397,7 @@ impl UiState {
         };
         let group_area = [
             any_right.then(|| span(right_left, bar.x + bar.w - edge)),
-            any_left.then(|| span(sys_x[0], left - gap)),
+            any_left.then(|| span(left0, left - gap)),
             act.is_some().then(|| span(title_x, title_x + title_max.max(act_text_x - title_x + act_tw))),
         ];
 
@@ -6451,10 +6492,10 @@ impl UiState {
             .filter(|_| date_a > 0.5)
             .map(|x| RectF { x, y, w: date_pw, h });
         // RAM / CPU pills open Task Manager
-        self.bar_sys_rect = show_sys.then(|| RectF {
-            x: sys_x[0],
+        self.bar_sys_rect = sys_x.last().map(|last| RectF {
+            x: left0,
             y,
-            w: sys_x[2] + sys_pw - sys_x[0],
+            w: last + sys_pw - left0,
             h,
         });
         // Popups that open on hover leave the click for the pill's own action; without hover the
@@ -6468,7 +6509,7 @@ impl UiState {
             }
         };
         if show_sys {
-            for x in sys_x {
+            for &x in sys_x {
                 self.widgets.push(HitItem {
                     rect: RectF { x, y, w: sys_pw, h },
                     action: pill_action(BarPop::SysMon, WidgetAction::OpenTaskManager),
@@ -6543,8 +6584,7 @@ impl UiState {
             let mid_y = y + h * 0.5;
 
             if show_sys {
-                for (i, (label, pct)) in [("RAM", ram), ("CPU", cpu), ("GPU", gpu)].into_iter().enumerate() {
-                    let x = sys_x[i];
+                for (&x, (label, pct)) in sys_x.iter().zip([("RAM", ram), ("CPU", cpu), ("GPU", gpu)]) {
                     pill(r, x, sys_pw);
                     let ring_col = if pct >= 90 {
                         Rgba::u8(248, 113, 113, 0.98)
@@ -7202,8 +7242,8 @@ impl UiState {
             use crate::reminders::{EXAMPLE_EN, EXAMPLE_VI};
             let hint = match lang {
                 Lang::Vi => format!("Thêm lời nhắc ({EXAMPLE_VI})"),
-                Lang::Zh => format!("添加提醒 ({EXAMPLE_EN})"),
-                _ => format!("Add a reminder ({EXAMPLE_EN})"),
+                Lang::Zh => format!("例如 {EXAMPLE_EN}（日/月）"),
+                _ => format!("e.g. {EXAMPLE_EN} (day/month)"),
             };
             let (hx, hw) = (px + 11.0, tw - 15.0);
             let hint_sz = sz * (hw / r.measure_text_width(&hint, family, sz, 500).max(1.0)).min(1.0);
@@ -9313,28 +9353,26 @@ impl UiState {
         let line_x = out_rect.x - 10.0;
         r.draw_line(line_x, art_y + 3.5, line_x, art_y + 19.5, 1.0, Rgba::new(1.0, 1.0, 1.0, 0.26));
         let mut left_btn = lock_rect;
-        if cfg!(target_os = "windows") {
-            for restart in [true, false] {
-                let b = RectF { x: left_btn.x - 32.0, ..left_btn };
-                left_btn = b;
-                let armed = self.power_confirm.is_some_and(|(p, _)| p == restart);
-                let hov = b.contains(self.mouse_x, self.mouse_y);
-                let (bx, by) = (b.x + 13.5, b.y + 13.5);
-                r.draw_glass_circle_btn(bx, by, 13.5, hov, false, false, accent);
-                if armed {
-                    r.fill_circle(bx, by, 13.5, Rgba::u8(239, 68, 68, 0.92));
-                }
-                let col = Rgba::new(1.0, 1.0, 1.0, 0.94);
-                if restart {
-                    draw_restart_icon(r, bx, by, col);
-                } else {
-                    draw_power_icon(r, bx, by, col);
-                }
-                self.widgets.push(HitItem {
-                    rect: b,
-                    action: WidgetAction::Power(restart),
-                });
+        for restart in [true, false] {
+            let b = RectF { x: left_btn.x - 32.0, ..left_btn };
+            left_btn = b;
+            let armed = self.power_confirm.is_some_and(|(p, _)| p == restart);
+            let hov = b.contains(self.mouse_x, self.mouse_y);
+            let (bx, by) = (b.x + 13.5, b.y + 13.5);
+            r.draw_glass_circle_btn(bx, by, 13.5, hov, false, false, accent);
+            if armed {
+                r.fill_circle(bx, by, 13.5, Rgba::u8(239, 68, 68, 0.92));
             }
+            let col = Rgba::new(1.0, 1.0, 1.0, 0.94);
+            if restart {
+                draw_restart_icon(r, bx, by, col);
+            } else {
+                draw_power_icon(r, bx, by, col);
+            }
+            self.widgets.push(HitItem {
+                rect: b,
+                action: WidgetAction::Power(restart),
+            });
         }
 
         // Top Bar: the lock button locks the PC (shown closed, not highlighted).
@@ -9877,11 +9915,9 @@ impl UiState {
             self.np_badge_w = w;
             w
         };
-        // Hide button (only the Windows reader can leave an app out): as wide as its longer label,
+        // Hide button: as wide as its longer label,
         // so nothing moves when it arms.
-        let can_hide = cfg!(target_os = "windows")
-            && self.media.has_session
-            && !self.media.raw_app_id.is_empty();
+        let can_hide = self.media.has_session && !self.media.raw_app_id.is_empty();
         let hide_w = if can_hide {
             let l = r.measure_text_width(tr.media_hide, family, 10.0 * fscale, 600);
             let a = r.measure_text_width(tr.media_hide_ask, family, 10.0 * fscale, 600);
@@ -11783,7 +11819,6 @@ fn draw_tabular_time(
 
 /// Local (month, day, weekday 0 = Sunday, hour, minute, second) — plus the year first.
 fn local_time_parts() -> (u16, u16, u16, u16, u16, u16, u16) {
-    #[cfg(target_os = "windows")]
     unsafe {
         use windows::Win32::Foundation::SYSTEMTIME;
         use windows::Win32::System::SystemInformation::GetLocalTime;
@@ -11796,24 +11831,6 @@ fn local_time_parts() -> (u16, u16, u16, u16, u16, u16, u16) {
             st.wHour,
             st.wMinute,
             st.wSecond,
-        )
-    }
-    #[cfg(not(target_os = "windows"))]
-    unsafe {
-        let secs = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as libc::time_t;
-        let mut tm: libc::tm = std::mem::zeroed();
-        libc::localtime_r(&secs, &mut tm);
-        (
-            (tm.tm_year + 1900).max(0) as u16,
-            (tm.tm_mon + 1).clamp(1, 12) as u16,
-            tm.tm_mday.clamp(1, 31) as u16,
-            tm.tm_wday.clamp(0, 6) as u16,
-            tm.tm_hour.clamp(0, 23) as u16,
-            tm.tm_min.clamp(0, 59) as u16,
-            tm.tm_sec.clamp(0, 60) as u16,
         )
     }
 }
@@ -11906,7 +11923,7 @@ fn load_reminders() -> Vec<crate::reminders::Reminder> {
     list
 }
 
-/// "today" or "18/12" for the reminder preview line.
+/// "today", "18/12" or "18 Dec" for the reminder preview line.
 fn day_line_short(lang: Lang, day: Option<(u32, u32)>) -> String {
     match day {
         None => match lang {
@@ -11914,6 +11931,13 @@ fn day_line_short(lang: Lang, day: Option<(u32, u32)>) -> String {
             Lang::Zh => "今天".to_string(),
             _ => "today".to_string(),
         },
+        // Read as month/day in some countries: the name of the month leaves no doubt.
+        Some((d, m)) if lang == Lang::En => {
+            const MONTHS: [&str; 12] = [
+                "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+            ];
+            format!("{d} {}", MONTHS[(m.clamp(1, 12) - 1) as usize])
+        }
         Some((d, m)) => format!("{d:02}/{m:02}"),
     }
 }
@@ -11945,22 +11969,11 @@ fn calendar_weekday_labels(lang: Lang) -> [&'static str; 7] {
 }
 
 fn format_clock_now(is24h: bool) -> String {
-    #[cfg(target_os = "windows")]
     let (h, m) = unsafe {
         use windows::Win32::Foundation::SYSTEMTIME;
         use windows::Win32::System::SystemInformation::GetLocalTime;
         let st: SYSTEMTIME = GetLocalTime();
         (st.wHour, st.wMinute)
-    };
-    #[cfg(not(target_os = "windows"))]
-    let (h, m) = unsafe {
-        let secs = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as libc::time_t;
-        let mut tm: libc::tm = std::mem::zeroed();
-        libc::localtime_r(&secs, &mut tm);
-        (tm.tm_hour.clamp(0, 23) as u16, tm.tm_min.clamp(0, 59) as u16)
     };
     if is24h {
         format!("{h:02}:{m:02}")
@@ -12676,7 +12689,6 @@ pub struct MagneticSnapResult {
 /// anchor points (top-center, top-left, top-right, taskbar-left, bottom work-area/center/edges)
 /// whenever within `threshold` DIPs.
 #[allow(clippy::too_many_arguments)]
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub fn compute_magnetic_snap(
     left: f32,
     top: f32,
@@ -12918,6 +12930,48 @@ mod tests {
             ..MediaInfo::default()
         });
         assert!(ui.media.thumbnail_bytes.is_none());
+    }
+
+    #[test]
+    fn audio_devices_open_as_their_button_was_left() {
+        let hw = HardwareProfile {
+            detected_refresh_hz: 60,
+            effective_fps_target: 60,
+            effective_hit_test_hz: 60,
+            cpu_cores: 4,
+            total_ram_gb: 8.0,
+            app_ram_mb: 10.0,
+        };
+        for shown in [false, true] {
+            let mut ui = UiState::new(AppConfig { show_audio_devices: shown, ..Default::default() }, hw.clone());
+            ui.expanded = true;
+            ui.tick(0.016);
+            assert_eq!(ui.audio_picker_open, shown);
+        }
+    }
+
+    #[test]
+    fn island_scale_leaves_the_pill_in_the_bar_alone() {
+        let hw = HardwareProfile {
+            detected_refresh_hz: 60,
+            effective_fps_target: 60,
+            effective_hit_test_hz: 60,
+            cpu_cores: 4,
+            total_ram_gb: 8.0,
+            app_ram_mb: 10.0,
+        };
+        let mut ui = UiState::new(AppConfig::default(), hw);
+        ui.bar_mode = true;
+        let size = ui.target_size();
+        ui.config.scale = 1.25;
+        assert_eq!(ui.target_size(), size);
+        // A cursor pushed against the top of the screen is on it, and it says what it is for.
+        assert_eq!(ui.hover_hit_rect().y, 0.0);
+        assert!(!ui.media.has_session && ui.shows_media());
+        ui.expanded = true;
+        assert!(ui.target_size().0 > 504.0);
+        ui.bar_mode = false;
+        assert!(!ui.shows_media());
     }
 
     #[test]

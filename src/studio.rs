@@ -348,7 +348,6 @@ impl UiState {
     }
 
     /// Text pasted as a look's code (`None` = the clipboard has none): a right one is used at once.
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub fn paste_look(&mut self, text: Option<&str>) -> Vec<UiEffect> {
         self.dirty = true;
         let Some(look) = text.and_then(Look::from_code) else {
@@ -366,7 +365,6 @@ impl UiState {
     }
 
     /// The code for the Copy button is in the clipboard.
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub fn look_copied(&mut self) {
         self.look_note = Some(LookNote::Copied);
         self.dirty = true;
@@ -765,10 +763,8 @@ impl UiState {
         let on = self.config.web_browsing_mode;
         let act = toggle(|c| &mut c.web_browsing_mode);
         y = self.row_toggle(r, c, y, tr.web_browse_title, tr.web_browse_sub, on, act);
-        if cfg!(target_os = "windows") {
-            let on = self.config.find_covers;
-            y = self.row_toggle(r, c, y, tr.find_covers_title, tr.find_covers_sub, on, toggle(|c| &mut c.find_covers));
-        }
+        let on = self.config.find_covers;
+        y = self.row_toggle(r, c, y, tr.find_covers_title, tr.find_covers_sub, on, toggle(|c| &mut c.find_covers));
         // Media apps hidden from the island, each with a button to bring it back
         for (i, app) in self.config.media_hidden.clone().iter().enumerate() {
             let pill = [(tr.media_show, false, WidgetAction::UnhideMedia(i))];
@@ -1130,9 +1126,7 @@ impl UiState {
         let saved = self.config.looks.clone();
         let cells = (saved.len() + 1).min(look::MAX_SAVED);
         let cards_h = cells.div_ceil(COLS) as f32 * (CARD_H + gap);
-        // Sharing needs the clipboard, which only the Windows app reads.
-        let share = cfg!(target_os = "windows");
-        let h = 46.0 + cards_h + 30.0 + if share { 40.0 } else { 4.0 };
+        let h = 46.0 + cards_h + 70.0;
         if c.hidden(y, h) {
             return y + h + ROW_GAP;
         }
@@ -1189,23 +1183,21 @@ impl UiState {
         let size = 11.0 * c.fscale;
         r.draw_text(text, x0, y1, right - x0, 24.0, c.family, size, 600, white(0.82), TextAlign::Left, c.crisp);
 
-        if share {
-            let y2 = y1 + 30.0;
-            let copy_w = r.measure_text_width(tr.look_copy, c.family, size, 600) + 26.0;
-            let paste_w = r.measure_text_width(tr.look_paste, c.family, size, 600) + 26.0;
-            let copy = RectF { x: c.x + c.w - 12.0 - copy_w, y: y2, w: copy_w, h: 28.0 };
-            let paste = RectF { x: copy.x - gap - paste_w, y: y2, w: paste_w, h: 28.0 };
-            let field = RectF { x: x0, y: y2, w: paste.x - gap - x0, h: 28.0 };
-            let inner = RectF { x: field.x + 10.0, w: field.w - 20.0, ..field };
-            if self.field_frame(r, c, field, FieldId::LookCode) {
-                self.edit_line(r, c, inner, size, TextAlign::Left);
-            } else {
-                let (text, col) = (tr.look_code_hint, white(0.55));
-                r.draw_text(text, inner.x, y2, inner.w, 28.0, c.family, size, 600, col, TextAlign::Left, c.crisp);
-            }
-            self.pill(r, c, paste, tr.look_paste, false, WidgetAction::Look(LookAct::Paste));
-            self.pill(r, c, copy, tr.look_copy, false, WidgetAction::Look(LookAct::Copy));
+        let y2 = y1 + 30.0;
+        let copy_w = r.measure_text_width(tr.look_copy, c.family, size, 600) + 26.0;
+        let paste_w = r.measure_text_width(tr.look_paste, c.family, size, 600) + 26.0;
+        let copy = RectF { x: c.x + c.w - 12.0 - copy_w, y: y2, w: copy_w, h: 28.0 };
+        let paste = RectF { x: copy.x - gap - paste_w, y: y2, w: paste_w, h: 28.0 };
+        let field = RectF { x: x0, y: y2, w: paste.x - gap - x0, h: 28.0 };
+        let inner = RectF { x: field.x + 10.0, w: field.w - 20.0, ..field };
+        if self.field_frame(r, c, field, FieldId::LookCode) {
+            self.edit_line(r, c, inner, size, TextAlign::Left);
+        } else {
+            let (text, col) = (tr.look_code_hint, white(0.55));
+            r.draw_text(text, inner.x, y2, inner.w, 28.0, c.family, size, 600, col, TextAlign::Left, c.crisp);
         }
+        self.pill(r, c, paste, tr.look_paste, false, WidgetAction::Look(LookAct::Paste));
+        self.pill(r, c, copy, tr.look_copy, false, WidgetAction::Look(LookAct::Copy));
         y + h + ROW_GAP
     }
 

@@ -6,9 +6,9 @@
 
 use serde::{Deserialize, Serialize};
 
-/// What the empty field shows how to type.
-pub const EXAMPLE_EN: &str = "meeting 3pm";
-pub const EXAMPLE_VI: &str = "họp 3h chiều";
+/// What the empty field shows how to type. Dates are day/month: no month 25, so Christmas says so.
+pub const EXAMPLE_EN: &str = "meeting 3pm 25/12";
+pub const EXAMPLE_VI: &str = "họp 3h chiều 25/12";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -534,7 +534,7 @@ mod tests {
         assert_eq!((r.text.as_str(), r.day, r.hour, r.minute), ("call mum", 14, 18, 0));
         for (s, text) in [(EXAMPLE_EN, "meeting"), (EXAMPLE_VI, "họp")] {
             let r = p(s);
-            assert_eq!((r.text.as_str(), r.day, r.hour, r.minute), (text, 14, 15, 0));
+            assert_eq!((r.text.as_str(), r.month, r.day, r.hour, r.minute), (text, 12, 25, 15, 0));
         }
         let r = p("call mum 6h30pm");
         assert_eq!((r.hour, r.minute), (18, 30));

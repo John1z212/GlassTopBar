@@ -91,6 +91,8 @@ pub struct AppConfig {
     pub show_media_in_idle: bool,
     pub web_browsing_mode: bool,    // auto-ignore short social/feed video sounds (TikTok, Reels, Threads, Shorts)
     pub find_covers: bool,          // look a song's cover up online when Spotify sends none
+    /// The output / input devices in the music popup, as its speaker button left them.
+    pub show_audio_devices: bool,
     pub show_lyrics: bool,          // show live synced lyrics in collapsed pill (hides EQ & right widgets)
     pub lyrics_show_icon: bool,     // show album art circle on left of lyric pill (false = pure centered lyrics)
     pub lyrics_idle_lines: u8,      // 1..=3 lines visible in collapsed lyric pill
@@ -236,6 +238,7 @@ impl Default for AppConfig {
             show_media_in_idle: true,
             web_browsing_mode: false,
             find_covers: true,
+            show_audio_devices: true,
             show_lyrics: true,
             lyrics_show_icon: false,
             lyrics_idle_lines: 1,
@@ -289,13 +292,12 @@ fn config_file_path() -> &'static Path {
 /// to another PC (or moving it) keeps every setting. A development build in
 /// `<crate>/target/<profile>/` uses `<crate>/data`, so `cargo clean` never wipes it. When that
 /// folder can't be written (e.g. under Program Files) it falls back to `%APPDATA%\GlassTopBar`.
-#[cfg(target_os = "windows")]
 pub fn data_dir() -> &'static Path {
     static DIR: OnceLock<PathBuf> = OnceLock::new();
     DIR.get_or_init(build_data_dir)
 }
 
-/// Folder for the app's own data files (reminders, ...), next to config.json on every platform.
+/// Folder for the app's own data files (reminders, ...), next to config.json.
 pub fn app_data_dir() -> PathBuf {
     config_file_path()
         .parent()
@@ -303,7 +305,6 @@ pub fn app_data_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-#[cfg(target_os = "windows")]
 fn legacy_data_dir() -> PathBuf {
     std::env::var("APPDATA")
         .map(PathBuf::from)
@@ -311,7 +312,6 @@ fn legacy_data_dir() -> PathBuf {
         .join("GlassTopBar")
 }
 
-#[cfg(target_os = "windows")]
 fn portable_root(exe_dir: &Path) -> PathBuf {
     let in_target = exe_dir
         .parent()
@@ -322,7 +322,6 @@ fn portable_root(exe_dir: &Path) -> PathBuf {
     }
 }
 
-#[cfg(target_os = "windows")]
 fn build_data_dir() -> PathBuf {
     let legacy = legacy_data_dir();
     let Some(exe_dir) = std::env::current_exe()
@@ -357,35 +356,7 @@ fn build_data_dir() -> PathBuf {
 }
 
 fn build_config_file_path() -> PathBuf {
-    #[cfg(target_os = "windows")]
-    {
-        data_dir().join("config.json")
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let base = std::env::var("HOME")
-            .map(|h| {
-                PathBuf::from(h)
-                    .join("Library")
-                    .join("Application Support")
-            })
-            .unwrap_or_else(|_| PathBuf::from("."));
-        base.join("Rustamic").join("config.json")
-    }
-    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
-    {
-        let base = std::env::var("XDG_CONFIG_HOME")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var("HOME")
-                    .ok()
-                    .map(|h| PathBuf::from(h).join(".config"))
-            })
-            .unwrap_or_else(|| PathBuf::from("."));
-        base.join("rustamic").join("config.json")
-    }
+    data_dir().join("config.json")
 }
 
 /// How long popups wait before closing when instant collapse is off.
@@ -473,7 +444,6 @@ mod tests {
         assert_eq!(c.bar_pill_order(), [7, 5, 0, 1, 2, 3, 4, 6]);
     }
 
-    #[cfg(target_os = "windows")]
     #[test]
     fn each_glass_preset_keeps_its_own_values() {
         let mut c = AppConfig { glass_preset: "smoked".into(), glass_opacity: 0.30, ..Default::default() };

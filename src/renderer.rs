@@ -290,6 +290,8 @@ pub struct NativeRenderer {
     glow_pass: std::cell::Cell<Option<(Rgba, f32)>>,
     /// Hue strips by the saturation (%) they show, and the two veils of `draw_shade_plane`.
     hue_brushes: HashMap<u8, ID2D1LinearGradientBrush>,
+    /// `push_side_fade`: the faded part of the width, and its mask
+    side_fade: Option<(f32, ID2D1LinearGradientBrush)>,
     shade_brushes: Option<(ID2D1LinearGradientBrush, ID2D1LinearGradientBrush)>,
     dwrite: IDWriteFactory,
     fonts_loaded: bool,
@@ -791,6 +793,7 @@ impl NativeRenderer {
                 text_edge: TextEdge::Shadow,
                 glow_pass: std::cell::Cell::new(None),
                 hue_brushes: HashMap::new(),
+                side_fade: None,
                 shade_brushes: None,
                 frame_clip: None,
                 bar_art_key: (0, 0, 0),
@@ -1737,12 +1740,21 @@ impl NativeRenderer {
     /// Composites everything drawn until `pop_layer` with a uniform `opacity` (Top Bar fade-in).
     /// The offscreen layer is only as big as `bounds` `(x, y, w, h)`, which the drawing must stay
     /// inside (unbounded, it covered the whole clip, often the whole bar canvas).
-    pub fn push_opacity_layer_in(&self, opacity: f32, (x, y, w, h): (f32, f32, f32, f32)) {
+    pub fn push_opacity_layer_in(&self, opacity: f32, bounds: (f32, f32, f32, f32)) {
+        self.push_layer_in(opacity, None, bounds);
+    }
+
+    fn push_layer_in(
+        &self,
+        opacity: f32,
+        mask: Option<&ID2D1LinearGradientBrush>,
+        (x, y, w, h): (f32, f32, f32, f32),
+    ) {
         use windows::Win32::Graphics::Direct2D::{
             ID2D1Layer, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_LAYER_OPTIONS1_NONE,
             D2D1_LAYER_PARAMETERS1,
         };
-        let params = D2D1_LAYER_PARAMETERS1 {
+        let mut params = D2D1_LAYER_PARAMETERS1 {
             contentBounds: D2D_RECT_F {
                 left: x,
                 top: y,
@@ -1753,12 +1765,37 @@ impl NativeRenderer {
             maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
             maskTransform: translation(0.0),
             opacity: opacity.clamp(0.0, 1.0),
-            opacityBrush: std::mem::ManuallyDrop::new(None),
+            opacityBrush: std::mem::ManuallyDrop::new(mask.and_then(|b| b.cast().ok())),
             layerOptions: D2D1_LAYER_OPTIONS1_NONE,
         };
         unsafe {
             self.dc.PushLayer(&params, None::<&ID2D1Layer>);
+            std::mem::ManuallyDrop::drop(&mut params.opacityBrush);
         }
+    }
+
+    /// Composites what is drawn in the box until `pop_layer` with its right end fading out, and
+    /// its left end too once `moved` DIPs of it have scrolled away.
+    pub fn push_side_fade(&mut self, x: f32, y: f32, w: f32, h: f32, moved: f32) {
+        const FADE: f32 = 16.0;
+        let part = (FADE / w.max(1.0)).min(0.5);
+        if self.side_fade.as_ref().is_none_or(|(p, _)| *p != part) {
+            let stop = |position, a| D2D1_GRADIENT_STOP {
+                position,
+                color: Rgba::new(1.0, 1.0, 1.0, a).to_d2d(),
+            };
+            self.side_fade = self
+                .make_linear_brush(&[stop(0.0, 0.0), stop(part, 1.0), stop(1.0 - part, 1.0), stop(1.0, 0.0)])
+                .map(|b| (part, b));
+        }
+        let mask = self.side_fade.as_ref().map(|(_, b)| b);
+        if let Some(b) = mask {
+            unsafe {
+                b.SetStartPoint(D2D_POINT_2F { x: x - (FADE - moved).clamp(0.0, FADE), y });
+                b.SetEndPoint(D2D_POINT_2F { x: x + w, y });
+            }
+        }
+        self.push_layer_in(1.0, mask, (x, y, w, h));
     }
 
     pub fn pop_layer(&self) {

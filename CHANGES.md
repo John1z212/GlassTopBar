@@ -4,6 +4,28 @@ GlassTopBar is a modified version of [Rustamic (Dynamic Rust)](https://github.co
 
 The original commits are still in the history of this repository, so `git diff 86d4586` shows every line that changed.
 
+## 1.1.1, 16 December 2026
+
+New:
+
+- With no music playing, the island shows a note, a resting wave and "Nothing playing", so you can tell where it is and open it.
+
+Changed:
+
+- The list of audio devices in the music popup stays open or closed, the way you left it.
+- The calendar's example shows that dates are day/month (`meeting 3pm 25/12`).
+- Island Scale changes the size of the popups only. The bar keeps its height.
+- Long window titles are cut shorter, and narrow screens leave out the less important pills, so the island always has room.
+- The README has pictures of every feature. The original's changelog is now linked to instead of copied.
+
+Fixed:
+
+- The island could be too small to point at, or too large for the bar, at some screen sizes and scales.
+
+Removed:
+
+- The Linux and macOS code. This version is for Windows only; the original has builds for both.
+
 ## 1.1.0, 16 December 2026
 
 New:

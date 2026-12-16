@@ -73,8 +73,7 @@ pub fn island_canvas_offset_dip(cfg: &AppConfig) -> Option<f32> {
     if !is_active(cfg) {
         return None;
     }
-    let pill_h = ISLAND_PILL_H * cfg.scale.clamp(0.85, 1.25);
-    let pill_top = MARGIN_TOP + (BAR_H - pill_h) * 0.5;
+    let pill_top = MARGIN_TOP + (BAR_H - ISLAND_PILL_H) * 0.5;
     Some(pill_top - ISLAND_PILL_Y_IN_CANVAS)
 }
 
