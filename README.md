@@ -68,6 +68,8 @@ Every pill can be turned off, and those on the right can be dragged into another
 
 Type a reminder the way you would say it: `call mum 6pm`, `in 30 min tea`, `meeting 3pm 25/12`. Dates are read as **day/month**, so `18/12` is 18 December. When it is time, the reminder appears on the bar.
 
+Everything you have planned is listed day by day. What is over is gone the next day.
+
 ### System Monitor
 
 <img src="docs/images/system-monitor.webp" alt="System Monitor with usage graphs and a list of apps" width="520">

@@ -23,9 +23,19 @@ pub struct Reminder {
     /// Already shown (it stays listed, dimmed, for that day).
     #[serde(default)]
     pub fired: bool,
+    /// Came due hours before the app could show it (the PC was off): it stays listed until it is
+    /// deleted, for a month at most.
+    #[serde(default)]
+    pub missed: bool,
 }
 
 impl Reminder {
+    /// Still belongs in the list on `today` (a `day_number`).
+    pub fn is_current(&self, today: i64) -> bool {
+        let day = day_number(self.year, self.month, self.day);
+        day >= today || ((!self.fired || self.missed) && day >= today - 30)
+    }
+
     /// Minutes since 1970-01-01 local time, for ordering and due checks.
     pub fn stamp(&self) -> i64 {
         day_number(self.year, self.month, self.day) * 1440 + (self.hour * 60 + self.minute) as i64
@@ -526,6 +536,28 @@ mod tests {
 
     fn p(s: &str) -> Parsed {
         parse(s, NOW, TODAY).unwrap_or_else(|| panic!("no parse for {s}"))
+    }
+
+    #[test]
+    fn reminders_leave_the_day_after_unless_missed() {
+        let today = day_number(2026, 12, 16);
+        let rm = |day, fired, missed| Reminder {
+            id: 1,
+            text: String::new(),
+            year: 2026,
+            month: 12,
+            day,
+            hour: 9,
+            minute: 0,
+            fired,
+            missed,
+        };
+        assert!(rm(17, false, false).is_current(today));
+        assert!(rm(16, true, false).is_current(today), "over, but still today");
+        assert!(!rm(15, true, false).is_current(today));
+        assert!(rm(15, false, false).is_current(today), "not looked at yet");
+        assert!(rm(15, true, true).is_current(today), "missed while the PC was off");
+        assert!(!rm(15, true, true).is_current(today + 30));
     }
 
     #[test]

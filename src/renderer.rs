@@ -1226,18 +1226,19 @@ impl NativeRenderer {
         }
     }
 
-    pub fn begin_frame(&mut self, sharpness: &str) {
+    /// Starts a frame that redraws what the last two changed, plus `also` (DIPs as drawn then).
+    pub fn begin_frame(&mut self, sharpness: &str, also: Option<crate::ui::RectF>) {
         self.text_edge = match sharpness {
             "smooth" => TextEdge::None,
             "glow" => TextEdge::Glow,
             _ => TextEdge::Shadow,
         };
-        self.frame_clip = self.begin_frame_clear();
+        self.frame_clip = self.begin_frame_clear(also);
         self.island_dx = 0.0;
     }
 
     /// Clears the frame; returns the clip that was cleared (`None` = whole surface).
-    fn begin_frame_clear(&self) -> Option<D2D_RECT_F> {
+    fn begin_frame_clear(&self, also: Option<crate::ui::RectF>) -> Option<D2D_RECT_F> {
         unsafe {
             self.dc.BeginDraw();
             self.dc.SetTransform(&translation(0.0));
@@ -1250,7 +1251,10 @@ impl NativeRenderer {
             };
             if self.full_present_countdown == 0 {
                 if let (Some(p1), Some(p2)) = (self.prev_dirty_rect, self.prev2_dirty_rect) {
-                    let u = union_rect(p1, p2);
+                    let mut u = union_rect(p1, p2);
+                    if let Some(a) = also {
+                        u = union_rect(u, self.dirty_px(a.x, a.y, a.w, a.h));
+                    }
                     let inv_scale = 96.0 / self.dpi.max(72.0);
                     let clip = D2D_RECT_F {
                         left: (u.left as f32 * inv_scale - 2.0).max(0.0),
@@ -1272,9 +1276,8 @@ impl NativeRenderer {
         }
     }
 
-    /// Presents the frame using DXGI `Present1` with a tight dirty rectangle covering only the
-    /// capsule + shadow (+ previous frame's bounds), cutting DWM composition bandwidth by ~90% when collapsed!
-    pub fn end_frame_dirty(&mut self, vsync: bool, dip_x: f32, dip_y: f32, dip_w: f32, dip_h: f32) {
+    /// The pixels a repainted area covers, with the margin its shadow needs.
+    fn dirty_px(&self, dip_x: f32, dip_y: f32, dip_w: f32, dip_h: f32) -> RECT {
         let scale = (self.dpi / 96.0).max(1.0);
         let dip_x = dip_x + self.island_dx;
         let pad_l = 14.0;
@@ -1282,12 +1285,18 @@ impl NativeRenderer {
         let pad_r = 14.0;
         let pad_b = 20.0;
 
-        let cur = RECT {
+        RECT {
             left: (((dip_x - pad_l) * scale).floor() as i32).clamp(0, self.phys_w as i32),
             top: (((dip_y - pad_t) * scale).floor() as i32).clamp(0, self.phys_h as i32),
             right: (((dip_x + dip_w + pad_r) * scale).ceil() as i32).clamp(0, self.phys_w as i32),
             bottom: (((dip_y + dip_h + pad_b) * scale).ceil() as i32).clamp(0, self.phys_h as i32),
-        };
+        }
+    }
+
+    /// Presents the frame using DXGI `Present1` with a tight dirty rectangle covering only the
+    /// capsule + shadow (+ previous frame's bounds), cutting DWM composition bandwidth by ~90% when collapsed!
+    pub fn end_frame_dirty(&mut self, vsync: bool, dip_x: f32, dip_y: f32, dip_w: f32, dip_h: f32) {
+        let cur = self.dirty_px(dip_x, dip_y, dip_w, dip_h);
 
         let is_lost_hr = |code: i32| -> bool {
             const D2DERR_RECREATE_TARGET: i32 = 0x8899_000Cu32 as i32;

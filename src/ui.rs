@@ -674,6 +674,14 @@ pub struct UiState {
     rem_focused: bool,
     rem_next_at: Option<Instant>,
     cal_sel: Option<(i32, u32, u32)>,
+    /// Reminder list: scroll position, where it is gliding to, and the furthest it goes.
+    rem_scroll: f32,
+    rem_scroll_to: f32,
+    rem_scroll_max: f32,
+    /// Bring the picked day to the top of the list at the next draw (none picked: the list starts over).
+    rem_show_day: bool,
+    /// The calendar popup's left side, where the wheel scrolls the list.
+    rem_panel: Option<RectF>,
     pub active_slider: Option<(SliderId, RectF, f32, f32)>,
     /// Order row in the settings: the pill held, whether the order changed, where the row is
     order_drag: Option<usize>,
@@ -918,6 +926,11 @@ impl UiState {
             rem_input: String::new(),
             rem_focused: false,
             cal_sel: None,
+            rem_scroll: 0.0,
+            rem_scroll_to: 0.0,
+            rem_scroll_max: 0.0,
+            rem_show_day: true,
+            rem_panel: None,
             active_slider: None,
             order_drag: None,
             order_moved: false,
@@ -1396,7 +1409,8 @@ impl UiState {
             h: (cal.y - pill.y + 1.0).max(0.0),
         };
         let inside = pill.contains(x, y) || cal.contains(x, y) || bridge.contains(x, y);
-        let until = aim_step(&mut self.cal_aim, inside, pill.y, cal, x, y);
+        let grace = self.aim_grace_ms(x, y);
+        let until = aim_step(&mut self.cal_aim, inside, grace, pill.y, cal, x, y);
         if inside {
             if self.cal_aim_close {
                 self.cal_aim_close = false;
@@ -1414,6 +1428,12 @@ impl UiState {
             Some(_) => true,
             None => false,
         }
+    }
+
+    /// How long a cursor at (x, y) may pause on its way to the open popup.
+    fn aim_grace_ms(&self, x: f32, y: f32) -> u64 {
+        let on_pill = self.bar_pills.iter().chain([&self.bar_date_rect]).flatten().any(|r| r.contains(x, y));
+        if on_pill { AIM_GRACE_PILL_MS } else { AIM_GRACE_MS }
     }
 
     pub fn set_calendar_hover(&mut self, on: bool) {
@@ -1814,9 +1834,8 @@ impl UiState {
     /// animations, the bar's pills and marquee don't touch it).
     fn popup_animating(&self) -> bool {
         (self.cal_t - self.cal_target()).abs() > 0.001
-            || self.cal_tail > 0
+            || (self.cal_tail > 0 && self.cal_rect.is_none())
             || self.pop_animating()
-            || self.pop_tail > 0
             || self.focused_field.is_some()
             || self.rem_focused
             || self.wifi_pw_focused
@@ -1879,6 +1898,7 @@ impl UiState {
             || self.bar_blocks_frames > 0
             || self.idle_title_scrolling()
             || (self.cal_t - self.cal_target()).abs() > 0.001
+            || self.rem_scroll != self.rem_scroll_to
             || (self.cal_tail > 0 && self.cal_rect.is_none())
             || (self.notif_tail > 0 && self.notif_chip_rect.is_none())
             || self.pop_animating()
@@ -1947,6 +1967,7 @@ impl UiState {
         consider(self.cal_close_at);
         consider(self.pop_pending.map(|p| p.1));
         consider(self.pop_close_at);
+        consider(self.bin_empty_confirm.map(|at| at + BIN_CONFIRM));
         // Reminders: wake for the next one (at least every 10 minutes, so a changed clock or a
         // resume from sleep is caught too)
         consider(
@@ -2022,6 +2043,7 @@ impl UiState {
             auto_spring_us
         } else if self.notif_chip_moving()
             || (self.cal_t - self.cal_target()).abs() > 0.001
+            || self.rem_scroll != self.rem_scroll_to
             || (self.cal_tail > 0 && self.cal_rect.is_none())
             || self.pop_moving()
             || (self.notif_tail > 0 && self.notif_chip_rect.is_none())
@@ -2248,6 +2270,9 @@ impl UiState {
                 self.rehover = true;
                 self.dirty = true;
             }
+            if self.cal_open && self.cal_t <= 0.0 {
+                self.drop_old_reminders();
+            }
             let target = self.cal_target();
             if (self.cal_t - target).abs() > 0.001 {
                 // Same spring as the Island's own popups (music popup morph).
@@ -2266,9 +2291,27 @@ impl UiState {
             if self.cal_t <= 0.0 && !self.cal_open {
                 self.cal_view = None;
                 self.cal_sel = None;
+                self.rem_show_day = true;
+                self.rem_panel = None;
+            }
+            if self.rem_scroll != self.rem_scroll_to {
+                let k = if self.config.reduce_motion {
+                    1.0
+                } else {
+                    1.0 - (-REM_SCROLL_SPEED * dt.clamp(0.001, 0.05)).exp()
+                };
+                self.rem_scroll += (self.rem_scroll_to - self.rem_scroll) * k;
+                if (self.rem_scroll - self.rem_scroll_to).abs() < 0.3 {
+                    self.rem_scroll = self.rem_scroll_to;
+                }
+                self.dirty = true;
             }
         }
 
+        if self.bin_empty_confirm.is_some_and(|at| at.elapsed() >= BIN_CONFIRM) {
+            self.bin_empty_confirm = None;
+            self.dirty = true;
+        }
         if self.rem_next_at.is_some_and(|t| Instant::now() >= t) {
             self.fire_due_reminders();
         }
@@ -2730,6 +2773,7 @@ impl UiState {
                     let t = local_time_parts();
                     let today = (t.0 as i32, t.1 as u32, t.2 as u32);
                     self.cal_sel = if (y, m, d) == today { None } else { Some((y, m, d)) };
+                    self.rem_show_day = true;
                 }
                 WidgetAction::RemFocus => {
                     if !self.rem_focused {
@@ -2868,7 +2912,7 @@ impl UiState {
                 }
                 WidgetAction::OpenRecycleBin => effects.push(UiEffect::OpenRecycleBin),
                 WidgetAction::EmptyRecycleBin => {
-                    let armed = self.bin_empty_confirm.is_some_and(|at| at.elapsed().as_secs_f32() <= 3.0);
+                    let armed = self.bin_empty_confirm.is_some_and(|at| at.elapsed() < BIN_CONFIRM);
                     if armed {
                         self.bin_empty_confirm = None;
                         effects.push(UiEffect::EmptyRecycleBin);
@@ -3385,7 +3429,15 @@ impl UiState {
 
     pub fn on_wheel(&mut self, delta: i32) -> Vec<UiEffect> {
         let mut effects = Vec::new();
-        if self.cal_hover && self.cal_t > 0.5 {
+        if self.cal_t > 0.5 && self.rem_panel.is_some_and(|p| p.contains(self.mouse_x, self.mouse_y)) {
+            // Calendar popup, left side: the reminder list (a notch is about two rows; a touchpad
+            // sends many small steps)
+            let to = (self.rem_scroll_to - delta as f32 * 0.5).clamp(0.0, self.rem_scroll_max);
+            if to != self.rem_scroll_to {
+                self.rem_scroll_to = to;
+                self.dirty = true;
+            }
+        } else if self.cal_hover && self.cal_t > 0.5 {
             // Calendar popup: wheel flips months
             let step = self.wheel_step(delta);
             if step != 0 {
@@ -3466,7 +3518,9 @@ impl UiState {
 
     /// Horizontal wheel / two-finger sideways swipe: flips expanded pages (or calendar months).
     pub fn on_hwheel(&mut self, delta: i32) -> Vec<UiEffect> {
-        if self.cal_hover && self.cal_t > 0.5 {
+        if self.cal_t > 0.5 && self.rem_panel.is_some_and(|p| p.contains(self.mouse_x, self.mouse_y)) {
+            // Scrolling the reminder list on a touchpad is never perfectly vertical
+        } else if self.cal_hover && self.cal_t > 0.5 {
             let step = self.wheel_step(delta);
             if step != 0 {
                 self.cal_shift_month(step);
@@ -4142,7 +4196,16 @@ impl UiState {
         let lost = if crisp { ((2.4 - contrast) / 0.8).clamp(0.0, 1.0) } else { 0.0 };
         r.set_ink(ink.paler(0.65 * lost));
         r.set_tone(tone, self.config.art_strength.clamp(0.0, 2.0));
-        r.begin_frame(if lost > 0.0 { "glow" } else { &self.config.font_sharpness });
+        // A popup that stayed out of the last frames is not in the area they leave to redraw
+        let popup_area = [
+            self.cal_last_area.filter(|_| self.cal_rect.is_some()),
+            self.pop_last_area.filter(|_| self.pop_rect.is_some()),
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|_| !popup_same)
+        .reduce(union_rectf);
+        r.begin_frame(if lost > 0.0 { "glow" } else { &self.config.font_sharpness }, popup_area);
         if !self.show_studio() {
             (self.fonts, self.shades_open) = (None, None);
         }
@@ -7039,6 +7102,7 @@ impl UiState {
             hour: p.hour,
             minute: p.minute,
             fired: false,
+            missed: false,
         });
         self.reminders.sort_by_key(|r| r.stamp());
         self.rem_input.clear();
@@ -7046,6 +7110,7 @@ impl UiState {
         let t = local_time_parts();
         let today = (t.0 as i32, t.1 as u32, t.2 as u32);
         self.cal_sel = ((p.year, p.month, p.day) != today).then_some((p.year, p.month, p.day));
+        self.rem_show_day = true;
         self.cal_view = ((p.year, p.month) != (today.0, today.1)).then_some((p.year, p.month));
         self.save_reminders();
     }
@@ -7057,6 +7122,15 @@ impl UiState {
             .spawn(move || crate::reminders::save(&list));
         self.schedule_reminders();
         self.dirty = true;
+    }
+
+    /// Before the calendar opens: what was over on an earlier day is gone.
+    fn drop_old_reminders(&mut self) {
+        let before = self.reminders.len();
+        keep_current(&mut self.reminders);
+        if self.reminders.len() != before {
+            self.save_reminders();
+        }
     }
 
     fn schedule_reminders(&mut self) {
@@ -7074,7 +7148,7 @@ impl UiState {
     }
 
     /// Shows reminders that are due on the Island (ones missed by more than 6 hours, e.g. while
-    /// the PC was off, are only marked as done).
+    /// the PC was off, only stay in the list).
     fn fire_due_reminders(&mut self) {
         let t = local_time_parts();
         let now = crate::reminders::now_stamp((t.0 as i32, t.1 as u32, t.2 as u32, t.4 as u32, t.5 as u32));
@@ -7083,7 +7157,8 @@ impl UiState {
         for r in self.reminders.iter_mut().filter(|r| !r.fired && r.stamp() <= now) {
             r.fired = true;
             changed = true;
-            if now - r.stamp() <= 360 {
+            r.missed = now - r.stamp() > 360;
+            if !r.missed {
                 show = Some(r.clone());
             }
         }
@@ -7114,7 +7189,46 @@ impl UiState {
         self.dirty = true;
     }
 
-    /// Left side of the calendar popup: the picked day's reminders and the input.
+    /// Every reminder under the line of its day, oldest first. The picked day is always there,
+    /// also with nothing on it. Returns the lines and the height they take.
+    fn rem_lines(&self) -> (Vec<RemLine>, f32) {
+        let mut out = Vec::with_capacity(self.reminders.len() * 2 + 2);
+        let mut y = 0.0;
+        let add_day = |out: &mut Vec<RemLine>, y: &mut f32, day, empty: bool| {
+            if !out.is_empty() {
+                *y += REM_DAY_GAP;
+            }
+            out.push(RemLine { y: *y, day, what: RemWhat::Day });
+            *y += REM_DAY_H;
+            if empty {
+                out.push(RemLine { y: *y, day, what: RemWhat::Nothing });
+                *y += REM_ROW_H;
+            }
+        };
+        let mut picked = self.cal_sel;
+        let mut last = None;
+        for (i, rm) in self.reminders.iter().enumerate() {
+            let day = (rm.year, rm.month, rm.day);
+            if last != Some(day) {
+                if let Some(p) = picked.filter(|p| *p <= day) {
+                    if p < day {
+                        add_day(&mut out, &mut y, p, true);
+                    }
+                    picked = None;
+                }
+                add_day(&mut out, &mut y, day, false);
+                last = Some(day);
+            }
+            out.push(RemLine { y, day, what: RemWhat::Item(i) });
+            y += REM_ROW_H;
+        }
+        if let Some(p) = picked {
+            add_day(&mut out, &mut y, p, true);
+        }
+        (out, y)
+    }
+
+    /// Left side of the calendar popup: every reminder, day by day, and the input.
     #[allow(clippy::too_many_arguments)]
     fn draw_reminders_panel(
         &mut self,
@@ -7131,25 +7245,14 @@ impl UiState {
         let white = |a: f32| Rgba::new(1.0, 1.0, 1.0, a * ca);
         let (mx, my) = (self.mouse_x, self.mouse_y);
         let interactive = ca > 0.5;
-        let (dy, dm, dd) = self.rem_day();
         let t = local_time_parts();
-        let is_today = (dy, dm, dd) == (t.0 as i32, t.1 as u32, t.2 as u32);
+        let today = (t.0 as i32, t.1 as u32, t.2 as u32);
         let (title, empty) = match lang {
             Lang::Vi => ("Nhắc nhở", "Chưa có lời nhắc"),
             Lang::Zh => ("提醒", "暂无提醒"),
             _ => ("Reminders", "No reminders"),
         };
         r.draw_text(title, x + pad, y + 12.0, w - pad * 2.0, 28.0, family, 16.0 * fscale, 700, white(0.98), TextAlign::Left, crisp);
-        let day_line = if is_today {
-            match lang {
-                Lang::Vi => "Hôm nay".to_string(),
-                Lang::Zh => "今天".to_string(),
-                _ => "Today".to_string(),
-            }
-        } else {
-            calendar_today_line(lang, weekday_of(dy, dm, dd) as u16, dd as u16, dm as u16, dy as u16)
-        };
-        r.draw_text(&day_line, x + pad, y + 40.0, w - pad * 2.0, 18.0, family, 11.5 * fscale, 500, white(0.62), TextAlign::Left, crisp);
 
         // Input (bottom) and the parse preview right above it
         let in_h = 34.0;
@@ -7157,37 +7260,89 @@ impl UiState {
         let preview = if self.rem_focused { self.rem_parse_preview() } else { None };
         let list_bottom = in_rect.y - if preview.is_some() { 26.0 } else { 8.0 };
 
-        // Reminder rows
-        let row_h = 32.0;
-        let list_y = y + 68.0;
-        let day_items: Vec<(u64, String, String, bool)> = self
-            .reminders
-            .iter()
-            .filter(|r| (r.year, r.month, r.day) == (dy, dm, dd))
-            .map(|r| (r.id, format!("{:02}:{:02}", r.hour, r.minute), r.text.clone(), r.fired))
-            .collect();
-        let fit = (((list_bottom - list_y) / row_h).floor() as usize).max(1);
-        let show_n = if day_items.len() > fit { fit - 1 } else { day_items.len() };
-        if day_items.is_empty() {
-            r.draw_text(empty, x + pad, list_y + 4.0, w - pad * 2.0, 20.0, family, 12.0 * fscale, 500, white(0.42), TextAlign::Left, crisp);
+        // Reminders, day by day: only the lines in view are drawn
+        let view = RectF { x: x + 4.0, y: y + 40.0, w: w - 4.0, h: list_bottom - y - 40.0 };
+        let (lines, total_h) = self.rem_lines();
+        self.rem_panel = Some(RectF { x, y, w, h });
+        self.rem_scroll_max = (total_h - view.h).max(0.0);
+        let picked = self.rem_day();
+        if std::mem::take(&mut self.rem_show_day) {
+            self.rem_scroll_to = match self.cal_sel {
+                Some(d) => lines.iter().find(|l| l.day >= d).map_or(0.0, |l| l.y),
+                None => 0.0,
+            };
+            if self.cal_t < 0.99 {
+                self.rem_scroll = self.rem_scroll_to;
+            }
         }
+        self.rem_scroll_to = self.rem_scroll_to.min(self.rem_scroll_max);
+        self.rem_scroll = self.rem_scroll.min(self.rem_scroll_max);
         let time_col = Rgba::new(
             (accent.r * 0.55 + 0.45).min(1.0),
             (accent.g * 0.55 + 0.45).min(1.0),
             (accent.b * 0.55 + 0.45).min(1.0),
             ca,
         );
-        for (i, (id, time, text, fired)) in day_items.iter().take(show_n).enumerate() {
-            let ry = list_y + row_h * i as f32;
-            let row = RectF { x: x + pad - 6.0, y: ry, w: w - pad * 2.0 + 12.0, h: row_h - 4.0 };
-            let hov = row.contains(mx, my);
+        // A line partly out of view fades instead of showing cut letters
+        let shown = |ry: f32, h: f32| {
+            (((ry + h).min(view.y + view.h) - ry.max(view.y)) / h).clamp(0.0, 1.0)
+        };
+        let quiet = |r: &mut NativeRenderer, ry: f32| {
+            r.draw_text(empty, x + pad + 2.0, ry, w - pad * 2.0, REM_ROW_H - 4.0, family, 12.0 * fscale, 500, white(0.42 * shown(ry, REM_ROW_H - 4.0)), TextAlign::Left, crisp);
+        };
+        r.push_rect_clip(view.x, view.y, view.w, view.h);
+        if lines.is_empty() {
+            quiet(r, view.y);
+        }
+        let in_view = view.contains(mx, my);
+        for line in &lines {
+            let ry = view.y + line.y - self.rem_scroll;
+            if ry + REM_ROW_H < view.y {
+                continue;
+            }
+            if ry > view.y + view.h {
+                break;
+            }
+            let i = match line.what {
+                RemWhat::Day => {
+                    let (dy, dm, dd) = line.day;
+                    let mut txt = calendar_today_line(lang, weekday_of(dy, dm, dd) as u16, dd as u16, dm as u16, dy as u16);
+                    if line.day == today {
+                        let word = match lang {
+                            Lang::Vi => "Hôm nay",
+                            Lang::Zh => "今天",
+                            _ => "Today",
+                        };
+                        txt = format!("{word} · {txt}");
+                    }
+                    // New reminders land on the bright one unless they name a day
+                    let a = shown(ry, 18.0);
+                    let col = if line.day == picked {
+                        time_col.with_alpha(ca * a)
+                    } else {
+                        white(a * if line.day < today { 0.42 } else { 0.62 })
+                    };
+                    r.draw_text(&txt, x + pad, ry, w - pad * 2.0, 18.0, family, 11.5 * fscale, 600, col, TextAlign::Left, crisp);
+                    continue;
+                }
+                RemWhat::Nothing => {
+                    quiet(r, ry);
+                    continue;
+                }
+                RemWhat::Item(i) => i,
+            };
+            let rm = &self.reminders[i];
+            let row = RectF { x: x + pad - 6.0, y: ry, w: w - pad * 2.0 + 12.0, h: REM_ROW_H - 4.0 };
+            let hov = in_view && row.contains(mx, my);
             if hov {
                 r.fill_rounded_rect(row.x, row.y, row.w, row.h, 10.0, white(0.08));
             }
-            let a = if *fired { 0.45 } else { 1.0 };
-            r.draw_text(time, row.x + 8.0, ry, 44.0, row.h, family, 12.0 * fscale, 700, time_col.with_alpha(ca * a), TextAlign::Left, crisp);
-            r.draw_text(&ellipsize_chars(text, 24), row.x + 54.0, ry, row.w - 54.0 - 26.0, row.h, family, 12.5 * fscale, 600, white(0.92 * a), TextAlign::Left, crisp);
+            let a = shown(ry, row.h) * if rm.fired && !rm.missed { 0.45 } else { 1.0 };
+            let time = format!("{:02}:{:02}", rm.hour, rm.minute);
+            r.draw_text(&time, row.x + 8.0, ry, 44.0, row.h, family, 12.0 * fscale, 700, time_col.with_alpha(ca * a), TextAlign::Left, crisp);
+            r.draw_text(&ellipsize_chars(&rm.text, 24), row.x + 54.0, ry, row.w - 54.0 - 26.0, row.h, family, 12.5 * fscale, 600, white(0.92 * a), TextAlign::Left, crisp);
             if hov {
+                let id = rm.id;
                 let cx = row.x + row.w - 14.0;
                 let cy = ry + row.h * 0.5;
                 let del = RectF { x: cx - 10.0, y: cy - 10.0, w: 20.0, h: 20.0 };
@@ -7199,13 +7354,15 @@ impl UiState {
                 r.draw_line(cx - 3.5, cy - 3.5, cx + 3.5, cy + 3.5, 1.5, c);
                 r.draw_line(cx + 3.5, cy - 3.5, cx - 3.5, cy + 3.5, 1.5, c);
                 if interactive {
-                    self.widgets.push(HitItem { rect: del, action: WidgetAction::RemDelete(*id) });
+                    self.widgets.push(HitItem { rect: del, action: WidgetAction::RemDelete(id) });
                 }
             }
         }
-        if day_items.len() > show_n {
-            let more = format!("+{}", day_items.len() - show_n);
-            r.draw_text(&more, x + pad + 2.0, list_y + row_h * show_n as f32, w - pad * 2.0, row_h - 4.0, family, 12.0 * fscale, 600, white(0.5), TextAlign::Left, crisp);
+        r.pop_rect_clip();
+        if self.rem_scroll_max > 1.0 {
+            let len = (view.h * view.h / total_h).max(24.0);
+            let off = (view.h - len) * (self.rem_scroll / self.rem_scroll_max);
+            r.fill_rounded_rect(x + w - 8.0, view.y + off, 3.0, len, 1.5, white(0.28));
         }
 
         if let Some(p) = preview.as_ref() {
@@ -7599,9 +7756,10 @@ impl UiState {
         let typing = self.wifi_pw_focused && self.bar_pop == Some(BarPop::Wifi);
         let inside = over_pop || on_own_pill || typing;
         // On its way from the pill to the popup (diagonally, across the bar beside the pill).
+        let grace = self.aim_grace_ms(x, y);
         let aim_until = match (self.bar_pop, self.pop_rect.filter(|_| self.pop_t > 0.05)) {
             (Some(k), Some(p)) if self.pop_open => match self.bar_pills[k.idx()] {
-                Some(pill) => aim_step(&mut self.pop_aim, inside, pill.y, p, x, y),
+                Some(pill) => aim_step(&mut self.pop_aim, inside, grace, pill.y, p, x, y),
                 None => None,
             },
             _ => {
@@ -8144,7 +8302,7 @@ impl UiState {
         // Empty: the first click arms it (turns red), the second within 3 s empties the bin.
         let eb = RectF { y: btn.y + btn.h + 8.0, ..btn };
         let can_empty = n > 0 || self.bar_data.bin_bytes > 0;
-        let armed = can_empty && self.bin_empty_confirm.is_some_and(|at| at.elapsed().as_secs_f32() <= 3.0);
+        let armed = can_empty && self.bin_empty_confirm.is_some_and(|at| at.elapsed() < BIN_CONFIRM);
         let ehov = can_empty && self.hover_at(eb);
         r.draw_glass_pill_btn(eb.x, eb.y, eb.w, eb.h, 16.0, ehov, false, accent);
         if armed {
@@ -11415,6 +11573,28 @@ fn draw_battery_icon(r: &NativeRenderer, x: f32, mid_y: f32, s: f32, b: Battery)
     }
 }
 
+/// Reminder list in the calendar popup: the line of a day, the space above the next one, a
+/// reminder, and how fast the list glides after the wheel.
+const REM_DAY_H: f32 = 26.0;
+const REM_DAY_GAP: f32 = 8.0;
+const REM_ROW_H: f32 = 32.0;
+const REM_SCROLL_SPEED: f32 = 22.0;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum RemWhat {
+    Day,
+    Item(usize),
+    /// The picked day has no reminders.
+    Nothing,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct RemLine {
+    y: f32,
+    day: (i32, u32, u32),
+    what: RemWhat,
+}
+
 /// The cursor heading from a Top Bar pill to its popup: how close it got, and when it last got
 /// closer. Leaving the pill diagonally (to a button at the popup's far side) crosses the bar
 /// beside the pill, outside the pill and the popup: that used to close the popup at once.
@@ -11444,6 +11624,10 @@ impl HoverAim {
 
 /// How long the cursor may sit still (or wander sideways) on its way to a popup.
 const AIM_GRACE_MS: u64 = 250;
+/// The same while it is over another pill: stopping there means that one is wanted.
+const AIM_GRACE_PILL_MS: u64 = 100;
+/// "Press again" on the Recycle Bin's Empty button lasts this long.
+const BIN_CONFIRM: std::time::Duration = std::time::Duration::from_secs(3);
 
 fn rect_dist(r: RectF, x: f32, y: f32) -> f32 {
     let dx = (r.x - x).max(x - (r.x + r.w)).max(0.0);
@@ -11455,7 +11639,15 @@ fn rect_dist(r: RectF, x: f32, y: f32) -> f32 {
 /// edge). `inside` = over the pill or the popup: (re)starts the aim. Otherwise the cursor still
 /// counts as on its way while it is in the band of the bar right above the popup and keeps
 /// getting closer to it; returns until when (the popup closes then if it never arrives).
-fn aim_step(aim: &mut Option<HoverAim>, inside: bool, pill_top: f32, target: RectF, x: f32, y: f32) -> Option<Instant> {
+fn aim_step(
+    aim: &mut Option<HoverAim>,
+    inside: bool,
+    grace_ms: u64,
+    pill_top: f32,
+    target: RectF,
+    x: f32,
+    y: f32,
+) -> Option<Instant> {
     let now = Instant::now();
     let dist = rect_dist(target, x, y);
     if inside {
@@ -11476,7 +11668,7 @@ fn aim_step(aim: &mut Option<HoverAim>, inside: bool, pill_top: f32, target: Rec
         w: target.w + 32.0,
         h: (target.y - pill_top + 8.0).max(0.0),
     };
-    let grace = std::time::Duration::from_millis(AIM_GRACE_MS);
+    let grace = std::time::Duration::from_millis(grace_ms);
     match aim {
         Some(a) if band.contains(x, y) && now.duration_since(a.at) < grace => {
             if dist < a.dist - 0.5 {
@@ -11914,13 +12106,16 @@ fn calendar_month_title(lang: Lang, year: i32, month: u32) -> String {
 
 /// Calendar popup subtitle: today's weekday + `dd-mm-yyyy`.
 fn load_reminders() -> Vec<crate::reminders::Reminder> {
-    let t = local_time_parts();
-    let today = crate::reminders::day_number(t.0 as i32, t.1 as u32, t.2 as u32);
     let mut list = crate::reminders::load();
-    // Keep a month of history
-    list.retain(|r| crate::reminders::day_number(r.year, r.month, r.day) >= today - 30);
+    keep_current(&mut list);
     list.sort_by_key(|r| r.stamp());
     list
+}
+
+fn keep_current(list: &mut Vec<crate::reminders::Reminder>) {
+    let t = local_time_parts();
+    let today = crate::reminders::day_number(t.0 as i32, t.1 as u32, t.2 as u32);
+    list.retain(|r| r.is_current(today));
 }
 
 /// "today", "18/12" or "18 Dec" for the reminder preview line.
@@ -12930,6 +13125,105 @@ mod tests {
             ..MediaInfo::default()
         });
         assert!(ui.media.thumbnail_bytes.is_none());
+    }
+
+    #[test]
+    fn reminder_list_shows_every_day_and_scrolls() {
+        let hw = HardwareProfile {
+            detected_refresh_hz: 60,
+            effective_fps_target: 60,
+            effective_hit_test_hz: 60,
+            cpu_cores: 4,
+            total_ram_gb: 8.0,
+            app_ram_mb: 10.0,
+        };
+        let mut ui = UiState::new(AppConfig::default(), hw);
+        let rm = |id, day, hour| crate::reminders::Reminder {
+            id,
+            text: "x".into(),
+            year: 2030,
+            month: 12,
+            day,
+            hour,
+            minute: 0,
+            fired: false,
+            missed: false,
+        };
+        ui.reminders = vec![rm(1, 17, 9), rm(2, 17, 14), rm(3, 19, 9)];
+        let kinds = |ui: &UiState| ui.rem_lines().0.iter().map(|l| (l.day.2, l.what)).collect::<Vec<_>>();
+        use RemWhat::*;
+        let all = vec![(17, Day), (17, Item(0)), (17, Item(1)), (19, Day), (19, Item(2))];
+        assert_eq!(kinds(&ui), all);
+        // A picked day with reminders is not added twice; one without gets its own line
+        ui.cal_sel = Some((2030, 12, 19));
+        assert_eq!(kinds(&ui), all);
+        ui.cal_sel = Some((2030, 12, 18));
+        assert_eq!(kinds(&ui)[3..5], [(18, Day), (18, Nothing)]);
+        ui.cal_sel = Some((2030, 12, 25));
+        assert_eq!(kinds(&ui)[5..], [(25, Day), (25, Nothing)]);
+        let (lines, h) = ui.rem_lines();
+        assert_eq!(h, lines.last().unwrap().y + REM_ROW_H);
+
+        // The wheel glides over the list, stops at its ends and leaves the month alone
+        ui.cal_t = 1.0;
+        ui.cal_open = true;
+        ui.cal_hover = true;
+        ui.bar_mode = true;
+        ui.rem_panel = Some(RectF { x: 0.0, y: 0.0, w: 250.0, h: 300.0 });
+        ui.rem_scroll_max = 100.0;
+        (ui.mouse_x, ui.mouse_y) = (50.0, 100.0);
+        ui.on_wheel(-120);
+        assert_eq!((ui.rem_scroll, ui.rem_scroll_to), (0.0, 60.0));
+        assert!(ui.is_animating());
+        ui.tick(0.01);
+        assert!(ui.rem_scroll > 0.0 && ui.rem_scroll < 60.0);
+        ui.on_wheel(-1200);
+        for _ in 0..100 {
+            ui.tick(0.01);
+        }
+        assert_eq!(ui.rem_scroll, 100.0);
+        assert!(ui.cal_view.is_none());
+        ui.dirty = false;
+        ui.on_wheel(-120);
+        assert!(!ui.dirty, "nothing to redraw at the end of the list");
+    }
+
+    #[test]
+    fn an_open_settled_popup_is_not_repainted() {
+        let hw = HardwareProfile {
+            detected_refresh_hz: 60,
+            effective_fps_target: 60,
+            effective_hit_test_hz: 60,
+            cpu_cores: 4,
+            total_ram_gb: 8.0,
+            app_ram_mb: 10.0,
+        };
+        let mut ui = UiState::new(AppConfig::default(), hw);
+        let area = RectF { x: 0.0, y: 0.0, w: 10.0, h: 10.0 };
+        ui.bar_mode = true;
+        ui.cal_open = true;
+        ui.cal_t = ui.cal_target();
+        ui.cal_tail = 3;
+        ui.cal_rect = Some(area);
+        assert!(!ui.popup_animating());
+        ui.cal_rect = None;
+        assert!(ui.popup_animating(), "what it leaves behind still gets cleared");
+    }
+
+    #[test]
+    fn resting_on_another_pill_lets_go_of_the_popup_sooner() {
+        let hw = HardwareProfile {
+            detected_refresh_hz: 60,
+            effective_fps_target: 60,
+            effective_hit_test_hz: 60,
+            cpu_cores: 4,
+            total_ram_gb: 8.0,
+            app_ram_mb: 10.0,
+        };
+        let mut ui = UiState::new(AppConfig::default(), hw);
+        ui.bar_pills[BarPop::Bluetooth.idx()] = Some(RectF { x: 100.0, y: 4.0, w: 40.0, h: 32.0 });
+        assert_eq!(ui.aim_grace_ms(110.0, 20.0), AIM_GRACE_PILL_MS);
+        assert_eq!(ui.aim_grace_ms(150.0, 20.0), AIM_GRACE_MS);
     }
 
     #[test]

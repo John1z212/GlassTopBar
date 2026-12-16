@@ -9,10 +9,14 @@ The original commits are still in the history of this repository, so `git diff 8
 New:
 
 - With no music playing, the island shows a note, a resting wave and "Nothing playing", so you can tell where it is and open it.
+- The calendar lists every reminder under its day, and the list scrolls.
 
 Changed:
 
 - The list of audio devices in the music popup stays open or closed, the way you left it.
+- A reminder that is over is dimmed until the end of the day and gone the next. One that came due while the PC was off stays until you delete it.
+- Resting on another pill switches to its popup sooner.
+- An open popup is redrawn only when something in it changes, not with every step of the music bars.
 - The calendar's example shows that dates are day/month (`meeting 3pm 25/12`).
 - Island Scale changes the size of the popups only. The bar keeps its height.
 - Long window titles are cut shorter, and narrow screens leave out the less important pills, so the island always has room.
