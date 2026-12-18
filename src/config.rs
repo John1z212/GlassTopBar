@@ -13,8 +13,18 @@ pub struct HiddenMedia {
 
 pub const GLASS_PRESETS: [&str; 8] = ["liquid", "crystal", "frosted", "smoked", "navy", "pink", "silver", "custom"];
 
-/// The Top Bar's right-side pills, left to right as they are placed at first.
-pub const BAR_PILLS: [&str; 8] = ["tray", "bluetooth", "wifi", "battery", "date", "clock", "keyboard", "bin"];
+/// Every Top Bar pill, as `AppConfig::bar_order` names them.
+pub const BAR_PILLS: [&str; 14] = [
+    "tray", "bluetooth", "wifi", "battery", "date", "clock", "keyboard", "bin", "ram", "cpu", "gpu", "privacy",
+    "title", "music",
+];
+/// The Island (what plays): in the middle of the bar, or one of the side groups' pills.
+pub const PILL_MUSIC: usize = 13;
+/// The left group as it is at first; every other pill starts on the right.
+const LEFT_PILLS: [usize; 5] = [8, 9, 10, 11, 12];
+/// Top Bar looks: one long bubble, or a block per group (with a gap above, against the screen
+/// edges, or against them with soft curves).
+pub const BAR_STYLES: [&str; 4] = ["one", "split", "flush", "soft"];
 
 /// What the glass sliders were set to for one preset.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -48,13 +58,6 @@ pub struct AppConfig {
     pub glass_saved: BTreeMap<String, GlassValues>,
     pub accent_color: String,       // hex color
     pub text_color: String,         // hex color of every white text and icon
-    pub dock_position: String,      // "taskbar-left" | "top-center" | "top-left" | "top-right" | "custom"
-    pub custom_x: i32,              // legacy primary-monitor DIP anchor X (-1 = unset)
-    pub custom_y: i32,              // legacy primary-monitor DIP anchor Y (-1 = unset)
-    pub custom_screen_x: Option<i32>, // multi-monitor virtual-screen physical anchor X (supports negative coords)
-    pub custom_screen_y: Option<i32>, // multi-monitor virtual-screen physical anchor Y (supports negative coords)
-    pub monitor_anchor_x: Option<i32>, // virtual-screen physical X identifying the target monitor for presets
-    pub monitor_anchor_y: Option<i32>, // virtual-screen physical Y identifying the target monitor for presets
     pub scale: f32,                 // 0.85..1.25
     pub hover_to_open: bool,        // auto-expand on hover
     pub hover_open_delay_ms: u32,   // 0..1000
@@ -77,7 +80,12 @@ pub struct AppConfig {
     /// Top Bar keyboard input language pill (between the clock and the Recycle Bin).
     pub show_kbd_lang: bool,
     pub show_sys_stats: bool,
-    /// The user's own order of `BAR_PILLS`, left to right (empty = as they come).
+    /// One of `BAR_STYLES`.
+    pub bar_style: String,
+    /// Size of the whole Top Bar (0.8..1.1).
+    pub bar_size: f32,
+    /// The user's own place of the `BAR_PILLS`: the left group, `|`, the middle, `|`, the right
+    /// group, each left to right (empty = as they come; without `|`, the right group alone).
     pub bar_order: Vec<String>,
     /// Looks the user saved, and the one last switched to (1.., 0 = none).
     pub looks: Vec<crate::look::Look>,
@@ -108,9 +116,6 @@ pub struct AppConfig {
     pub progress_style: String,       // "wavy" | "slim"
     pub ctrl_click_through: bool,     // hold Ctrl while hovering to pass clicks through Island
     pub show_system_huds: bool,       // CapsLock/NumLock, laptop brightness, USB/Bluetooth device HUDs
-    pub lock_position: bool,          // lock Island position in place (prevent accidental drag-move)
-    pub auto_hide_edge: bool,         // auto-tuck pill into top screen edge when idle, reveal on hover
-    pub magnetic_snap: bool,          // magnetically snap pill to top-center/corners/edges while dragging
     pub pinned_files: Vec<String>,    // persisted File Drop Shelf references (never copied/moved)
     pub show_volume_hud: bool,
     pub ambient_glow: bool,
@@ -136,34 +141,55 @@ pub struct AppConfig {
 }
 
 impl AppConfig {
-    /// Indexes into `BAR_PILLS`, left to right; pills the saved order doesn't know go last.
-    pub fn bar_pill_order(&self) -> [usize; BAR_PILLS.len()] {
-        let mut out = [0; BAR_PILLS.len()];
-        let mut n = 0;
-        let saved = self.bar_order.iter().filter_map(|id| BAR_PILLS.iter().position(|p| p == id));
-        for i in saved.chain(0..BAR_PILLS.len()) {
-            if !out[..n].contains(&i) {
-                out[n] = i;
-                n += 1;
+    /// Indexes into `BAR_PILLS` of the left group, the middle (the Island or nothing) and the
+    /// right group, each left to right. Pills the saved order doesn't know go last in their own
+    /// group; only the Island may be in the middle.
+    pub fn bar_groups(&self) -> [Vec<usize>; 3] {
+        let mut g: [Vec<usize>; 3] = Default::default();
+        let mut seen = [false; BAR_PILLS.len()];
+        let mut side = if self.bar_order.iter().any(|s| s == "|") { 0 } else { 2 };
+        for id in &self.bar_order {
+            if id == "|" {
+                side = (side + 1).min(2);
+                continue;
+            }
+            let Some(i) = BAR_PILLS.iter().position(|p| p == id) else {
+                continue;
+            };
+            if !seen[i] && (side != 1 || i == PILL_MUSIC) {
+                seen[i] = true;
+                g[side].push(i);
             }
         }
-        out
+        for i in LEFT_PILLS.into_iter().chain(0..BAR_PILLS.len()) {
+            if !seen[i] {
+                seen[i] = true;
+                let side = if i == PILL_MUSIC { 1 } else if LEFT_PILLS.contains(&i) { 0 } else { 2 };
+                g[side].push(i);
+            }
+        }
+        g
     }
 
-    /// Moves a pill (index into `BAR_PILLS`) to place `to`, the others making room. Whether
-    /// anything changed.
-    pub fn move_bar_pill(&mut self, pill: usize, to: usize) -> bool {
-        let mut order = self.bar_pill_order().to_vec();
-        let Some(from) = order.iter().position(|&i| i == pill) else {
-            return false;
-        };
-        let to = to.min(order.len() - 1);
-        if from == to {
+    /// Moves a pill (index into `BAR_PILLS`) to place `at` of group `side` (0 left, 1 middle,
+    /// 2 right), the others making room. Whether anything changed.
+    pub fn move_bar_pill(&mut self, pill: usize, side: usize, at: usize) -> bool {
+        if side > 2 || (side == 1 && pill != PILL_MUSIC) {
             return false;
         }
-        order.remove(from);
-        order.insert(to, pill);
-        self.bar_order = order.into_iter().map(|i| BAR_PILLS[i].to_string()).collect();
+        let old = self.bar_groups();
+        let mut g = old.clone();
+        for list in &mut g {
+            list.retain(|&i| i != pill);
+        }
+        let at = at.min(g[side].len());
+        g[side].insert(at, pill);
+        if g == old {
+            return false;
+        }
+        let names = |l: &[usize]| l.iter().map(|&i| BAR_PILLS[i].to_string()).collect::<Vec<_>>();
+        let bar = || "|".to_string();
+        self.bar_order = [names(&g[0]), vec![bar()], names(&g[1]), vec![bar()], names(&g[2])].concat();
         true
     }
 
@@ -204,13 +230,6 @@ impl Default for AppConfig {
             glass_saved: BTreeMap::new(),
             accent_color: "#38bdf8".to_string(),
             text_color: "#ffffff".to_string(),
-            dock_position: "top-center".to_string(),
-            custom_x: -1,
-            custom_y: -1,
-            custom_screen_x: None,
-            custom_screen_y: None,
-            monitor_anchor_x: None,
-            monitor_anchor_y: None,
             scale: 1.0,
             hover_to_open: true,
             hover_open_delay_ms: 90,
@@ -229,6 +248,8 @@ impl Default for AppConfig {
             show_battery: true,
             show_kbd_lang: true,
             show_sys_stats: true,
+            bar_style: "one".to_string(),
+            bar_size: 1.0,
             bar_order: Vec::new(),
             looks: Vec::new(),
             look_sel: 0,
@@ -254,9 +275,6 @@ impl Default for AppConfig {
             progress_style: "wavy".to_string(),
             ctrl_click_through: true,
             show_system_huds: true,
-            lock_position: false,
-            auto_hide_edge: false,
-            magnetic_snap: true,
             pinned_files: Vec::new(),
             show_volume_hud: true,
             ambient_glow: true,
@@ -432,16 +450,20 @@ mod tests {
     #[test]
     fn bar_pills_keep_the_users_order() {
         let mut c = AppConfig::default();
-        assert_eq!(c.bar_pill_order(), [0, 1, 2, 3, 4, 5, 6, 7]);
+        let right = vec![0, 1, 2, 3, 4, 5, 6, 7];
+        assert_eq!(c.bar_groups(), [vec![8, 9, 10, 11, 12], vec![13], right.clone()]);
         // Battery to the right of the clock
-        assert!(c.move_bar_pill(3, 5));
-        assert_eq!(c.bar_pill_order(), [0, 1, 2, 4, 5, 3, 6, 7]);
-        assert!(!c.move_bar_pill(3, 5));
-        assert!(c.move_bar_pill(0, 99));
-        assert_eq!(c.bar_pill_order(), [1, 2, 4, 5, 3, 6, 7, 0]);
-        // Unknown and double names are skipped, missing ones go last.
+        assert!(c.move_bar_pill(3, 2, 5));
+        assert_eq!(c.bar_groups()[2], [0, 1, 2, 4, 5, 3, 6, 7]);
+        assert!(!c.move_bar_pill(3, 2, 5));
+        // The clock to the left group, the Island to the right one; nothing else in the middle.
+        assert!(c.move_bar_pill(5, 0, 0));
+        assert!(c.move_bar_pill(PILL_MUSIC, 2, 0));
+        assert!(!c.move_bar_pill(0, 1, 0));
+        assert_eq!(c.bar_groups(), [vec![5, 8, 9, 10, 11, 12], vec![], vec![13, 0, 1, 2, 4, 3, 6, 7]]);
+        // An order saved before the left group could change: the right group alone.
         c.bar_order = ["bin", "nope", "bin", "clock"].map(String::from).to_vec();
-        assert_eq!(c.bar_pill_order(), [7, 5, 0, 1, 2, 3, 4, 6]);
+        assert_eq!(c.bar_groups(), [vec![8, 9, 10, 11, 12], vec![13], vec![7, 5, 0, 1, 2, 3, 4, 6]]);
     }
 
     #[test]

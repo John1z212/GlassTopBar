@@ -14,7 +14,9 @@ use crate::system::SystemController;
 use crate::textedit::EditKey;
 use crate::topbar;
 use crate::tray::{TrayIcon, CMD_OPEN_STUDIO, CMD_QUIT, CMD_TOGGLE_VISIBLE};
-use crate::ui::{RectF, SystemHudKind, UiEffect, UiState, BOTTOM_PAD, CANVAS_H, CANVAS_W};
+use crate::ui::{
+    RectF, SystemHudKind, UiEffect, UiState, BAR_SIZE_MAX, BAR_SIZE_MIN, CANVAS_H, CANVAS_W,
+};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, GetLastError, BOOL, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT, POINT,
@@ -47,12 +49,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowExW, FindWindowW,
-    GetClassNameW, GetCursorPos, GetSystemMetrics, GetWindow, GetWindowLongW, GetWindowRect,
-    IsWindow, IsWindowVisible, KillTimer, LoadCursorW, LoadIconW, MsgWaitForMultipleObjectsEx,
+    GetCursorPos, GetSystemMetrics, GetWindowLongW, GetWindowRect,
+    KillTimer, LoadCursorW, LoadIconW, MsgWaitForMultipleObjectsEx,
     PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
     SetForegroundWindow, SetTimer, SetWindowDisplayAffinity, SetWindowLongW, SetWindowPos,
     ShowWindow, ShowWindowAsync, TranslateMessage, CS_HREDRAW, CS_VREDRAW, EVENT_SYSTEM_FOREGROUND,
-    EVENT_SYSTEM_MENUPOPUPEND, GWLP_HWNDPARENT, GWL_EXSTYLE, GW_HWNDPREV, HWND_TOPMOST, IDC_ARROW,
+    EVENT_SYSTEM_MENUPOPUPEND, GWL_EXSTYLE, HWND_TOPMOST, IDC_ARROW,
     MSG, MWMO_INPUTAVAILABLE, PBT_APMPOWERSTATUSCHANGE, PBT_POWERSETTINGCHANGE, PM_REMOVE, QS_ALLINPUT, SM_CXSCREEN,
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSENDCHANGING,
     SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
@@ -60,11 +62,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_DESTROY, WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES, WM_INPUT, WM_KEYDOWN,
     WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_POWERBROADCAST, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER,
-    WM_WINDOWPOSCHANGED, WNDCLASSEXW, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WNDCLASSEXW, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
     WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
-#[cfg(target_pointer_width = "64")]
-use windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW;
 
 const WM_APP_MEDIA: u32 = WM_APP + 1;
 const WM_APP_VOLUME: u32 = WM_APP + 2;
@@ -144,25 +144,6 @@ fn close_legacy_duplicate_windows(class_name: PCWSTR) {
     }
 }
 
-/// Clamps the DirectComposition canvas `HWND` strictly within its single target monitor's physical
-/// bounds (whenever the monitor is at least as large as the canvas) so `WS_EX_NOREDIRECTIONBITMAP`
-/// never straddles bezels across 2- or 3-monitor layouts.
-fn clamp_window_to_monitor(x: i32, y: i32, w: i32, h: i32, mon: RECT) -> (i32, i32) {
-    let mon_w = mon.right - mon.left;
-    let mon_h = mon.bottom - mon.top;
-    let cx = if mon_w >= w {
-        x.clamp(mon.left, mon.right - w)
-    } else {
-        mon.left + (mon_w - w) / 2
-    };
-    let cy = if mon_h >= h {
-        y.clamp(mon.top, mon.bottom - h)
-    } else {
-        mon.top + (mon_h - h) / 2
-    };
-    (cx, cy)
-}
-
 fn extend_dwm_glass_frame(hwnd: HWND) {
     unsafe {
         let use_host_backdrop = BOOL(1);
@@ -184,158 +165,22 @@ fn extend_dwm_glass_frame(hwnd: HWND) {
 
 const TIMER_CLOCK_ID: usize = 1;
 const TIMER_STUDIO_HW_ID: usize = 2;
-const TIMER_TOPMOST_ID: usize = 3;
 const TIMER_STARTUP_TRIM_ID: usize = 4;
 const TIMER_FULLSCREEN_ID: usize = 5;
 const TIMER_FALLBACK_HIT_ID: usize = 6;
 const TIMER_RAM_TRIM_ID: usize = 7;
-const TIMER_TOPMOST_BURST_ID: usize = 8;
 const TIMER_BRIGHTNESS_ID: usize = 9;
 /// One-shot: re-read the keyboard layout after asking the window in front to switch.
 const TIMER_KBD_ID: usize = 10;
+/// After Explorer (re)started: checks once a second that the bar's strip is kept free.
+const TIMER_APPBAR_ID: usize = 11;
 /// `HSHELL_LANGUAGE` from the shell hook: the keyboard language changed / a layout was added.
 const HSHELL_LANGUAGE: usize = 8;
 const DBT_DEVICEARRIVAL: usize = 0x8000;
 const DBT_DEVICEREMOVECOMPLETE: usize = 0x8004;
 
-/// Returns `true` for primary and secondary Windows Taskbar window classes.
-#[cfg_attr(not(test), allow(dead_code))]
-fn is_taskbar_class(class_name: &str) -> bool {
-    matches!(class_name, "Shell_TrayWnd" | "Shell_SecondaryTrayWnd")
-}
-
-/// Finds the Windows Taskbar (`Shell_TrayWnd` or `Shell_SecondaryTrayWnd`) residing on the same
-/// monitor as `hwnd`.
-fn find_taskbar_for_window(hwnd: HWND) -> Option<HWND> {
-    unsafe {
-        let target_mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-        // Explorer's taskbar (not this app's tray host, which also has the class name).
-        if let Some(primary) = crate::shell_win::real_taskbar() {
-            if !primary.is_invalid()
-                && MonitorFromWindow(primary, MONITOR_DEFAULTTONEAREST) == target_mon
-            {
-                return Some(primary);
-            }
-        }
-        let mut prev = HWND::default();
-        for _ in 0..16 {
-            let Ok(sec) = FindWindowExW(
-                HWND::default(),
-                prev,
-                w!("Shell_SecondaryTrayWnd"),
-                PCWSTR::null(),
-            ) else {
-                break;
-            };
-            if sec.is_invalid() || sec == prev {
-                break;
-            }
-            if MonitorFromWindow(sec, MONITOR_DEFAULTTONEAREST) == target_mon {
-                return Some(sec);
-            }
-            prev = sec;
-        }
-    }
-    None
-}
-
-/// Sets or clears the Win32 owner (`GWLP_HWNDPARENT`) of a top-level `WS_POPUP` window.
-/// Because the window remains a top-level popup (not `WS_CHILD`), Windows does NOT clip it to the
-/// Taskbar's 48px rect, while automatically keeping it strictly above its Taskbar owner even when
-/// Windows 11 promotes `Shell_TrayWnd` to `ZBID_IMMERSIVE_MOGO` (Start Menu / Task View).
-fn set_window_owner(hwnd: HWND, owner: HWND) {
-    unsafe {
-        #[cfg(target_pointer_width = "64")]
-        let _ = SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, owner.0 as isize);
-        #[cfg(target_pointer_width = "32")]
-        let _ = SetWindowLongW(hwnd, GWLP_HWNDPARENT, owner.0 as i32);
-    }
-}
-
-/// Attaches the current monitor's Taskbar as owner while bottom-docked and visible (and detaches
-/// whenever top-docked, dragging, hidden by fullscreen, or closing).
-fn sync_taskbar_owner(ctx: &mut AppContext) {
-    let want_owner = if ctx.ui.expand_up
-        && ctx.visible
-        && !ctx.hidden_by_fullscreen
-        && !ctx.drag.active
-    {
-        find_taskbar_for_window(ctx.hwnd).unwrap_or_default()
-    } else {
-        HWND::default()
-    };
-
-    let current_valid =
-        !ctx.taskbar_owner.is_invalid() && unsafe { IsWindow(ctx.taskbar_owner).as_bool() };
-    let effective_current = if current_valid {
-        ctx.taskbar_owner
-    } else {
-        HWND::default()
-    };
-
-    if effective_current != want_owner {
-        set_window_owner(ctx.hwnd, want_owner);
-        ctx.taskbar_owner = want_owner;
-        if !want_owner.is_invalid() {
-            ensure_above_taskbar(ctx.hwnd, true);
-        }
-    }
-}
-
-#[inline]
-fn wide_eq_ascii(wide: &[u16], ascii: &str) -> bool {
-    let b = ascii.as_bytes();
-    if wide.len() != b.len() {
-        return false;
-    }
-    for (&w, &c) in wide.iter().zip(b.iter()) {
-        if w != c as u16 {
-            return false;
-        }
-    }
-    true
-}
-
-/// Checks whether a visible Windows Taskbar (`Shell_TrayWnd` / `Shell_SecondaryTrayWnd`) on the
-/// SAME monitor currently sits above `hwnd` in the Z-order. Walks up to 96 sibling handles (`<10 µs`).
-fn is_taskbar_above(hwnd: HWND) -> bool {
-    unsafe {
-        let target_mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-        let mut cur = hwnd;
-        let mut buf = [0u16; 64];
-        for _ in 0..96 {
-            let Ok(prev) = GetWindow(cur, GW_HWNDPREV) else {
-                break;
-            };
-            if prev.is_invalid() || prev == cur {
-                break;
-            }
-            cur = prev;
-            if !IsWindowVisible(cur).as_bool() {
-                continue;
-            }
-            let len = GetClassNameW(cur, &mut buf) as usize;
-            if len == 0 || len >= buf.len() {
-                continue;
-            }
-            let is_tb = wide_eq_ascii(&buf[..len], "Shell_TrayWnd")
-                || wide_eq_ascii(&buf[..len], "Shell_SecondaryTrayWnd");
-            if is_tb && MonitorFromWindow(cur, MONITOR_DEFAULTTONEAREST) == target_mon {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-/// Re-asserts `HWND_TOPMOST` above the Windows Taskbar without activating the window or moving
-/// the owner Taskbar's own Z-order (`SWP_NOOWNERZORDER`).
-/// When `force` is `false`, performs a zero-DWM-cost Z-order check first and skips `SetWindowPos`
-/// if no Taskbar sits above `hwnd`.
-fn ensure_above_taskbar(hwnd: HWND, force: bool) {
-    if !force && !is_taskbar_above(hwnd) {
-        return;
-    }
+/// Puts the window above every other one again without activating it.
+fn raise_topmost(hwnd: HWND) {
     unsafe {
         let _ = SetWindowPos(
             hwnd,
@@ -347,29 +192,6 @@ fn ensure_above_taskbar(hwnd: HWND, force: bool) {
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING | SWP_NOOWNERZORDER,
         );
     }
-}
-
-/// Arms a short 6×75ms (~450ms) self-cancelling burst timer when docked near the Taskbar.
-/// Pressing the `Win` key or clicking the Taskbar causes `explorer.exe` to re-raise `Shell_TrayWnd`
-/// 50–250ms *after* `EVENT_SYSTEM_FOREGROUND`; this burst catches the delayed raise and then stops
-/// completely to keep idle CPU at 0.00%.
-fn arm_topmost_burst(ctx: &mut AppContext) {
-    if !ctx.ui.expand_up || !ctx.visible || ctx.hidden_by_fullscreen || ctx.drag.active {
-        return;
-    }
-    ctx.topmost_burst_left = 6;
-    unsafe {
-        let _ = SetTimer(ctx.hwnd, TIMER_TOPMOST_BURST_ID, 75, None);
-    }
-}
-
-#[derive(Default)]
-struct DragState {
-    armed: bool,
-    active: bool,
-    start_cursor: POINT,
-    start_win_x: i32,
-    start_win_y: i32,
 }
 
 struct AppContext {
@@ -403,7 +225,8 @@ struct AppContext {
     last_device_hud_at: Instant,
     prev_bt_names: Vec<String>,
     pending_drag_out_path: Option<String>,
-    drag: DragState,
+    /// The left button went down on the Island itself (not on one of its buttons).
+    pill_pressed: bool,
     last_capsule_click: Option<(Instant, POINT, bool)>,
     click_through: bool,
     cursor_in_halo: bool,
@@ -417,13 +240,11 @@ struct AppContext {
     last_raw_input_at: Instant,
     hover_guard_ms: u32,
     studio_timer_on: bool,
-    topmost_timer_on: bool,
-    topmost_burst_left: u8,
-    last_topmost_bump: Instant,
-    taskbar_owner: HWND,
     wm_taskbar_created: u32,
     /// Shell hook message (`HSHELL_*` notifications), 0 when the hook isn't registered.
     wm_shellhook: u32,
+    /// Checks left for `TIMER_APPBAR_ID`.
+    appbar_checks: u8,
     fullscreen_timer_on: bool,
     clock_timer_on: bool,
     /// Clock timer ticks every second (Top Bar time pill shows seconds) instead of every minute.
@@ -456,7 +277,7 @@ fn with_ctx<R>(f: impl FnOnce(&mut AppContext) -> R) -> Option<R> {
     })
 }
 
-fn get_monitor_info_from_handle(hmon: HMONITOR, fallback_dpi: f32) -> (RECT, RECT, f32) {
+fn get_monitor_info_from_handle(hmon: HMONITOR, fallback_dpi: f32) -> (RECT, f32) {
     unsafe {
         let mut info = MONITORINFO {
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
@@ -478,7 +299,7 @@ fn get_monitor_info_from_handle(hmon: HMONITOR, fallback_dpi: f32) -> (RECT, REC
             let w = info.rcMonitor.right - info.rcMonitor.left;
             let h = info.rcMonitor.bottom - info.rcMonitor.top;
             if w > 0 && h > 0 {
-                return (info.rcMonitor, info.rcWork, dpi);
+                return (info.rcMonitor, dpi);
             }
         }
         let w = GetSystemMetrics(SM_CXSCREEN).max(1280);
@@ -488,29 +309,18 @@ fn get_monitor_info_from_handle(hmon: HMONITOR, fallback_dpi: f32) -> (RECT, REC
             right: w,
             bottom: 1080,
         };
-        let work = RECT {
-            left: 0,
-            top: 0,
-            right: w,
-            bottom: 1032,
-        };
-        (mon, work, dpi)
+        (mon, dpi)
     }
 }
 
-fn get_primary_monitor_info(fallback_dpi: f32) -> (RECT, RECT, f32) {
+fn get_primary_monitor_info(fallback_dpi: f32) -> (RECT, f32) {
     let hmon = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
-    get_monitor_info_from_handle(hmon, fallback_dpi)
-}
-
-fn get_monitor_info_for_point(pt: POINT, fallback_dpi: f32) -> (RECT, RECT, f32) {
-    let hmon = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) };
     get_monitor_info_from_handle(hmon, fallback_dpi)
 }
 
 fn refresh_monitor_hz(ctx: &mut AppContext) {
     let hmon = unsafe { MonitorFromWindow(ctx.hwnd, MONITOR_DEFAULTTONEAREST) };
-    let (mon, _, dpi) = get_monitor_info_from_handle(hmon, ctx.dpi);
+    let (mon, dpi) = get_monitor_info_from_handle(hmon, ctx.dpi);
     let info = (mon.right - mon.left, mon.bottom - mon.top, (dpi / 96.0 * 100.0).round() as u32);
     if info != ctx.ui.display_info {
         ctx.ui.display_info = info;
@@ -552,7 +362,6 @@ fn clock_tick_ms(fast: bool) -> u32 {
 }
 
 fn sync_timers(ctx: &mut AppContext) {
-    sync_taskbar_owner(ctx);
     let want_sys = ctx.ui.wants_live_sys_stats();
     let prev_sys = ctx.sys_ctrl.active_flag.swap(want_sys, Ordering::Relaxed);
     if want_sys && !prev_sys {
@@ -585,24 +394,7 @@ fn sync_timers(ctx: &mut AppContext) {
             ctx.studio_timer_on = false;
         }
 
-        // 3. Taskbar topmost fallback timer (ONLY when expand_up / bottom-docked; checks Z-order
-        // first so zero DWM/SetWindowPos work happens unless Shell_TrayWnd actually slipped above us)
-        let want_topmost = ctx.ui.expand_up && ctx.visible && !ctx.hidden_by_fullscreen;
-        if want_topmost && !ctx.topmost_timer_on {
-            let _ = SetTimer(ctx.hwnd, TIMER_TOPMOST_ID, 1_500, None);
-            ctx.topmost_timer_on = true;
-        } else if !want_topmost {
-            if ctx.topmost_timer_on {
-                let _ = KillTimer(ctx.hwnd, TIMER_TOPMOST_ID);
-                ctx.topmost_timer_on = false;
-            }
-            if ctx.topmost_burst_left > 0 {
-                let _ = KillTimer(ctx.hwnd, TIMER_TOPMOST_BURST_ID);
-                ctx.topmost_burst_left = 0;
-            }
-        }
-
-        // 4. Fullscreen safety fallback timer (EVENT_SYSTEM_FOREGROUND handles app switch in <1ms;
+        // 3. Fullscreen safety fallback timer (EVENT_SYSTEM_FOREGROUND handles app switch in <1ms;
         // sparse 2.5s check catches in-window fullscreen toggles like YouTube 'F' key)
         let want_fs = ctx.ui.config.fullscreen_auto_hide && ctx.visible;
         if want_fs && !ctx.fullscreen_timer_on {
@@ -613,7 +405,7 @@ fn sync_timers(ctx: &mut AppContext) {
             ctx.fullscreen_timer_on = false;
         }
 
-        // 5. Hybrid in-game / elevated-app hover watchdog (handles games & Admin windows that block
+        // 4. Hybrid in-game / elevated-app hover watchdog (handles games & Admin windows that block
         // WM_INPUT via UIPI or exclusive Raw Input â€” 120ms when idle -> 0.00% CPU, 16ms when active!)
         let want_guard_ms = if ctx.visible && !ctx.hidden_by_fullscreen {
             if ctx.hover_guard_ms == 16 { 16 } else { 120 }
@@ -630,7 +422,7 @@ fn sync_timers(ctx: &mut AppContext) {
             ctx.hover_guard_ms = want_guard_ms;
         }
 
-        // 5b. Unregister global mouse Raw Input when hidden/fullscreen so 1000-4000Hz gaming mice
+        // 4b. Unregister global mouse Raw Input when hidden/fullscreen so 1000-4000Hz gaming mice
         // never wake our UI thread while the Island is hidden!
         let want_raw_mouse = ctx.visible && !ctx.hidden_by_fullscreen;
         if want_raw_mouse != ctx.raw_mouse_registered {
@@ -654,7 +446,7 @@ fn sync_timers(ctx: &mut AppContext) {
             }
         }
 
-        // 6. Laptop LCD brightness HUD monitor (ONLY on laptops with \\.\LCD + show_system_huds; 0 timers on desktops!)
+        // 5. Laptop LCD brightness HUD monitor (ONLY on laptops with \\.\LCD + show_system_huds; 0 timers on desktops!)
         let want_bright = ctx.has_laptop_lcd && ctx.ui.config.show_system_huds && ctx.visible;
         if want_bright && !ctx.brightness_timer_on {
             let _ = SetTimer(ctx.hwnd, TIMER_BRIGHTNESS_ID, 450, None);
@@ -666,105 +458,33 @@ fn sync_timers(ctx: &mut AppContext) {
     }
 }
 
-/// Positions the native canvas window for preset or custom free-drag coordinates on any monitor.
-/// Returns `(phys_w, phys_h, expand_up, anchor_align, win_rect, monitor_dpi)`.
-fn position_window(hwnd: HWND, cfg: &AppConfig, fallback_dpi: f32) -> (u32, u32, bool, u8, RECT, f32) {
-    let (mon, work, mon_dpi) = if cfg.dock_position == "custom" {
-        if let (Some(sx), Some(sy)) = (cfg.custom_screen_x, cfg.custom_screen_y) {
-            get_monitor_info_for_point(POINT { x: sx, y: sy }, fallback_dpi)
-        } else {
-            get_primary_monitor_info(fallback_dpi)
-        }
-    } else if let (Some(mx), Some(my)) = (cfg.monitor_anchor_x, cfg.monitor_anchor_y) {
-        get_monitor_info_for_point(POINT { x: mx, y: my }, fallback_dpi)
-    } else {
-        get_primary_monitor_info(fallback_dpi)
-    };
-
+/// Stretches the window over the top of the main monitor and reserves the bar's strip there as an
+/// AppBar. The Island UI is only shifted to stay centered, and lifted slightly so the collapsed
+/// pill sits vertically centered inside the bar bubble.
+/// The bar is drawn at size `k`; its strip is reserved again only with `reserve` (not while
+/// the size is being dragged, so the windows below don't jump at each step).
+/// Returns `(phys_w, phys_h, win_rect, monitor_dpi)`.
+fn position_window(hwnd: HWND, fallback_dpi: f32, k: f32, reserve: bool) -> (u32, u32, RECT, f32) {
+    let (mon, mon_dpi) = get_primary_monitor_info(fallback_dpi);
     let scale = (mon_dpi / 96.0).max(1.0);
-    let phys_w = (CANVAS_W * scale).round() as i32;
+    let island_w = (CANVAS_W * scale).round() as i32;
+    let phys_w = mon.right - mon.left;
     let phys_h = (CANVAS_H * scale).round() as i32;
-    let mon_w = mon.right - mon.left;
-    let mon_h = mon.bottom - mon.top;
-    let mon_w_dip = (mon_w as f32 / scale).max(320.0);
-    let mon_h_dip = (mon_h as f32 / scale).max(320.0);
-
-    let taskbar_h = (mon.bottom - work.bottom).max((48.0 * scale).round() as i32);
-    let pill_h_px = (36.0 * cfg.scale.clamp(0.85, 1.25) * scale).round() as i32;
-    let pad_top_px = (12.0 * scale).round() as i32;
-    let bottom_anchor_px = ((CANVAS_H - BOTTOM_PAD) * scale).round() as i32;
-
-    let top_y_px = mon.top + (10.0 * scale).round() as i32 - pad_top_px;
-
-    let (final_x, final_y, expand_up, anchor_align) = match cfg.dock_position.as_str() {
-        "taskbar-left" => {
-            let taskbar_top = mon.bottom - taskbar_h;
-            let pill_bottom = taskbar_top + (taskbar_h + pill_h_px) / 2;
-            (mon.left, pill_bottom - bottom_anchor_px, true, 0u8)
-        }
-        "top-left" => (mon.left, top_y_px, false, 0u8),
-        "top-right" => (mon.right - phys_w, top_y_px, false, 2u8),
-        "custom"
-            if (cfg.custom_screen_x.is_some() && cfg.custom_screen_y.is_some())
-                || (cfg.custom_x >= 0 && cfg.custom_y >= 0) =>
-        {
-            let (raw_cx_dip, raw_cy_dip) =
-                if let (Some(sx), Some(sy)) = (cfg.custom_screen_x, cfg.custom_screen_y) {
-                    (
-                        (sx - mon.left) as f32 / scale,
-                        (sy - mon.top) as f32 / scale,
-                    )
-                } else {
-                    (cfg.custom_x as f32, cfg.custom_y as f32)
-                };
-            let cx_dip = raw_cx_dip.clamp(4.0, (mon_w_dip - 4.0).max(4.0));
-            let cy_dip = raw_cy_dip.clamp(4.0, (mon_h_dip - 4.0).max(4.0));
-            let expand_up = cy_dip > (mon_h_dip * 0.5);
-            let align = if cx_dip < mon_w_dip * 0.34 {
-                0u8
-            } else if cx_dip > mon_w_dip * 0.66 {
-                2u8
-            } else {
-                1u8
-            };
-            let wx = match align {
-                0 => mon.left + ((cx_dip - 12.0) * scale).round() as i32,
-                2 => mon.left + ((cx_dip - (CANVAS_W - 12.0)) * scale).round() as i32,
-                _ => mon.left + ((cx_dip - CANVAS_W * 0.5) * scale).round() as i32,
-            };
-            let wy = if expand_up {
-                mon.top + ((cy_dip - (CANVAS_H - BOTTOM_PAD)) * scale).round() as i32
-            } else {
-                mon.top + ((cy_dip - 12.0) * scale).round() as i32
-            };
-            (wx, wy, expand_up, align)
-        }
-        _ => (mon.left + (mon_w - phys_w) / 2, top_y_px, false, 1u8),
+    let granted_top = match topbar::granted_top(hwnd, mon).filter(|_| !reserve) {
+        Some(top) => top,
+        None => topbar::reserve(hwnd, mon, scale, k),
     };
-
-    let (mut final_x, mut final_y) =
-        clamp_window_to_monitor(final_x, final_y, phys_w, phys_h, mon);
-    let mut phys_w = phys_w;
-    // Top Bar: the Island window stretches to the monitor width and reserves the top strip as an
-    // AppBar. The Island UI itself is unchanged: it is only shifted to stay centered, and lifted
-    // slightly so the collapsed pill sits vertically centered inside the bar bubble.
-    if let Some(off_dip) = topbar::island_canvas_offset_dip(cfg) {
-        let granted_top = topbar::reserve(hwnd, mon, scale);
-        let island_w = phys_w;
-        phys_w = mon_w;
-        final_x = mon.left;
-        final_y = granted_top + (off_dip * scale).round() as i32;
-        let canvas_w_dip = mon_w as f32 / scale;
-        topbar::set_layout(Some(topbar::Layout {
-            offset_x: ((mon_w - island_w) / 2) as f32 / scale,
-            bar_x: topbar::MARGIN_X,
-            bar_y: topbar::MARGIN_TOP - off_dip,
-            bar_w: canvas_w_dip - topbar::MARGIN_X * 2.0,
-            bar_h: topbar::BAR_H,
-        }));
-    } else {
-        topbar::release();
-    }
+    let final_x = mon.left;
+    let offset_y = topbar::island_offset_y(k);
+    let final_y = granted_top + (offset_y * scale).round() as i32;
+    topbar::set_layout(topbar::Layout {
+        offset_x: ((phys_w - island_w) / 2) as f32 / scale,
+        bar_x: topbar::MARGIN_X * k,
+        bar_y: topbar::MARGIN_TOP * k - offset_y,
+        bar_w: phys_w as f32 / scale - topbar::MARGIN_X * k * 2.0,
+        bar_h: topbar::BAR_H * k,
+        k,
+    });
 
     unsafe {
         let _ = SetWindowPos(
@@ -783,131 +503,16 @@ fn position_window(hwnd: HWND, cfg: &AppConfig, fallback_dpi: f32) -> (u32, u32,
         right: final_x + phys_w,
         bottom: final_y + phys_h,
     };
-    (phys_w as u32, phys_h as u32, expand_up, anchor_align, rect, mon_dpi)
+    (phys_w as u32, phys_h as u32, rect, mon_dpi)
 }
 
-/// Finalizes a free-drag drop across any connected monitor (including negative virtual coordinates,
-/// portrait monitors, and mixed-DPI setups): saves the exact virtual-screen anchor to config.json,
-/// adapts DPI & refresh rate for the target monitor, and updates expand direction without jumping.
-fn finalize_drag_drop(ctx: &mut AppContext) {
-    let old_scale = (ctx.dpi / 96.0).max(1.0);
-    let mut rc = RECT::default();
-    unsafe {
-        if GetWindowRect(ctx.hwnd, &mut rc).is_err() {
-            return;
-        }
-    }
-
-    let cap = ctx.ui.capsule_rect;
-    let cap_cx_px = rc.left as f32 + (cap.x + cap.w * 0.5) * old_scale;
-    let cap_cy_px = rc.top as f32 + (cap.y + cap.h * 0.5) * old_scale;
-    let target_pt = POINT {
-        x: cap_cx_px.round() as i32,
-        y: cap_cy_px.round() as i32,
-    };
-
-    let (mon, work, new_dpi) = get_monitor_info_for_point(target_pt, ctx.dpi);
-    let new_scale = (new_dpi / 96.0).max(1.0);
-    let mon_w_dip = ((mon.right - mon.left) as f32 / new_scale).max(320.0);
-    let mon_h_dip = ((mon.bottom - mon.top) as f32 / new_scale).max(320.0);
-    let work_bottom_dip = ((work.bottom - mon.top) as f32 / new_scale).clamp(120.0, mon_h_dip);
-
-    let cap_cx_dip = (cap_cx_px - mon.left as f32) / new_scale;
-    let cap_cy_dip = (cap_cy_px - mon.top as f32) / new_scale;
-    let cap_left = cap_cx_dip - cap.w * 0.5;
-    let cap_top = cap_cy_dip - cap.h * 0.5;
-
-    let mut c_left = cap_left.clamp(4.0, (mon_w_dip - cap.w - 4.0).max(4.0));
-    let mut c_top = cap_top.clamp(4.0, (mon_h_dip - cap.h - 4.0).max(4.0));
-
-    let shift_held = unsafe { GetAsyncKeyState(VK_SHIFT.0 as i32) } < 0;
-    if ctx.ui.config.magnetic_snap && !shift_held {
-        let snap = crate::ui::compute_magnetic_snap(
-            c_left,
-            c_top,
-            cap.w,
-            cap.h,
-            mon_w_dip,
-            mon_h_dip,
-            work_bottom_dip,
-            24.0,
-        );
-        if let Some(preset) = snap.preset {
-            ctx.ui.config.dock_position = preset.to_string();
-            ctx.ui.config.monitor_anchor_x = Some((mon.left + mon.right) / 2);
-            ctx.ui.config.monitor_anchor_y = Some((mon.top + mon.bottom) / 2);
-            let _ = config::save_config(&ctx.ui.config);
-
-            let (_, _, expand_up, align, rect, actual_dpi) =
-                position_window(ctx.hwnd, &ctx.ui.config, new_dpi);
-            ctx.dpi = actual_dpi;
-            ctx.win_rect = rect;
-            ctx.ui.set_anchor(expand_up, align);
-            refresh_monitor_hz(ctx);
-            sync_timers(ctx);
-            return;
-        }
-        c_left = snap.left.clamp(4.0, (mon_w_dip - cap.w - 4.0).max(4.0));
-        c_top = snap.top.clamp(0.0, (mon_h_dip - cap.h - 2.0).max(4.0));
-    }
-    let c_right = c_left + cap.w;
-    let c_bottom = c_top + cap.h;
-    let c_cx = c_left + cap.w * 0.5;
-    let c_cy = c_top + cap.h * 0.5;
-
-    let expand_up = c_cy > mon_h_dip * 0.5;
-    let align = if c_cx < mon_w_dip * 0.34 {
-        0u8
-    } else if c_cx > mon_w_dip * 0.66 {
-        2u8
-    } else {
-        1u8
-    };
-
-    let anchor_x_dip = match align {
-        0 => c_left,
-        2 => c_right,
-        _ => c_cx,
-    };
-    let anchor_y_dip = if expand_up { c_bottom } else { c_top };
-    let anchor_x_px = mon.left + (anchor_x_dip * new_scale).round() as i32;
-    let anchor_y_px = mon.top + (anchor_y_dip * new_scale).round() as i32;
-
-    ctx.ui.config.dock_position = "custom".to_string();
-    ctx.ui.config.custom_x = anchor_x_dip.round() as i32;
-    ctx.ui.config.custom_y = anchor_y_dip.round() as i32;
-    ctx.ui.config.custom_screen_x = Some(anchor_x_px);
-    ctx.ui.config.custom_screen_y = Some(anchor_y_px);
-    ctx.ui.config.monitor_anchor_x = Some((mon.left + mon.right) / 2);
-    ctx.ui.config.monitor_anchor_y = Some((mon.top + mon.bottom) / 2);
-    let _ = config::save_config(&ctx.ui.config);
-
-    ctx.dpi = new_dpi;
-    ctx.ui.set_anchor(expand_up, align);
-    let new_cap = ctx.ui.capsule_rect;
-    let new_win_x = mon.left + ((c_left - new_cap.x) * new_scale).round() as i32;
-    let new_win_y = mon.top + ((c_top - new_cap.y) * new_scale).round() as i32;
-    let new_phys_w = (CANVAS_W * new_scale).round() as i32;
-    let new_phys_h = (CANVAS_H * new_scale).round() as i32;
-    let (new_win_x, new_win_y) =
-        clamp_window_to_monitor(new_win_x, new_win_y, new_phys_w, new_phys_h, mon);
-    unsafe {
-        let _ = SetWindowPos(
-            ctx.hwnd,
-            HWND_TOPMOST,
-            new_win_x,
-            new_win_y,
-            new_phys_w,
-            new_phys_h,
-            SWP_NOACTIVATE | SWP_NOOWNERZORDER,
-        );
-    }
-    ctx.win_rect = RECT {
-        left: new_win_x,
-        top: new_win_y,
-        right: new_win_x + new_phys_w,
-        bottom: new_win_y + new_phys_h,
-    };
+/// Places the window again after the display, its scaling or another AppBar changed.
+fn reposition(ctx: &mut AppContext, dpi: f32) {
+    let k = ctx.ui.bar_size();
+    let (_, _, rect, actual_dpi) = position_window(ctx.hwnd, dpi, k, true);
+    ctx.dpi = actual_dpi;
+    ctx.win_rect = rect;
+    ctx.ui.dirty = true;
     refresh_monitor_hz(ctx);
     sync_timers(ctx);
 }
@@ -928,8 +533,8 @@ fn fit_window_height(ctx: &mut AppContext, now: Instant) -> Option<u64> {
     let full_h = ctx.win_rect.bottom - ctx.win_rect.top;
     let scale = (ctx.dpi / 96.0).max(1.0);
     let bar_only = topbar::layout()
-        .filter(|_| ctx.visible && !ctx.hidden_by_fullscreen && !ctx.ui.expand_up)
-        .filter(|_| !ctx.cursor_near_bar && !ctx.drag.armed && !ctx.drag.active)
+        .filter(|_| ctx.visible && !ctx.hidden_by_fullscreen)
+        .filter(|_| !ctx.cursor_near_bar && !ctx.pill_pressed)
         .map(|l| l.bar_y + l.bar_h + PAD_DIP)
         .filter(|&strip| ctx.ui.content_bottom <= strip);
     let (want_h, left) = match bar_only {
@@ -1015,7 +620,7 @@ fn apply_ghost_mode(hwnd: HWND, ghost: bool) {
 /// ZERO Mutex locks, and ZERO PostMessageW hops!
 /// Returns `true` if the cursor moved since the previous check.
 fn evaluate_hover_from_cursor(ctx: &mut AppContext, force: bool) -> bool {
-    if ctx.drag.armed || ctx.drag.active {
+    if ctx.pill_pressed {
         if ctx.click_through {
             set_click_through(ctx.hwnd, false);
             ctx.click_through = false;
@@ -1062,12 +667,6 @@ fn evaluate_hover_from_cursor(ctx: &mut AppContext, force: bool) -> bool {
         && pt.y <= (wr.bottom + halo);
     ctx.cursor_in_halo = in_halo;
 
-    // When bottom-docked over the Taskbar, ensure the pill pops above Shell_TrayWnd as soon as
-    // the cursor approaches the halo (so the Taskbar never hides collapsed pills or buttons).
-    if in_halo && ctx.ui.expand_up {
-        ensure_above_taskbar(ctx.hwnd, false);
-    }
-
     let lx = (pt.x - wr.left) as f64 / scale - topbar::island_dx() as f64;
     let ly = (pt.y - wr.top) as f64 / scale;
     // On or just below the Top Bar: give the window its full height now, before any popup
@@ -1111,7 +710,7 @@ fn evaluate_hover_from_cursor(ctx: &mut AppContext, force: bool) -> bool {
         pt.x >= wr.left
             && pt.x < wr.right
             && pt.y >= wr.top
-            && ly < (l.bar_y + l.bar_h + topbar::MARGIN_BOTTOM) as f64
+            && ly < (l.bar_y + l.bar_h + topbar::MARGIN_BOTTOM * l.k) as f64
     });
     ctx.on_bare_bar = on_bar && !(inside || inside_chip || inside_cal || inside_sys || inside_pop);
     let pass_through = ctx.ui.config.ctrl_click_through
@@ -1129,10 +728,8 @@ fn evaluate_hover_from_cursor(ctx: &mut AppContext, force: bool) -> bool {
         set_click_through(ctx.hwnd, should_ignore);
         ctx.click_through = should_ignore;
         if !should_ignore {
-            // Reinforce TOPMOST when entering Island so borderless games never steal hover/clicks,
-            // while avoiding unnecessary Z-order nudges when already above our Taskbar owner.
-            let has_owner = !ctx.taskbar_owner.is_invalid();
-            ensure_above_taskbar(ctx.hwnd, !has_owner);
+            // Reinforce TOPMOST when entering Island so borderless games never steal hover/clicks.
+            raise_topmost(ctx.hwnd);
         }
     }
     let island_hover = inside && !pass_through;
@@ -1161,7 +758,7 @@ fn set_hover_guard_ms(ctx: &mut AppContext, ms: u32) {
 }
 
 fn check_fullscreen_state(ctx: &mut AppContext) {
-    if !ctx.visible || ctx.ui.settings_open || ctx.drag.active {
+    if !ctx.visible || ctx.ui.settings_open {
         return;
     }
     let should_hide =
@@ -1318,23 +915,6 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
                     }
                 }
                 sync_lyrics_request(ctx);
-                sync_timers(ctx);
-            }
-            UiEffect::RepositionWindow => {
-                // Keep preset dock positions on the monitor the Island currently lives on
-                if ctx.ui.config.dock_position != "custom" {
-                    let hmon = unsafe { MonitorFromWindow(ctx.hwnd, MONITOR_DEFAULTTONEAREST) };
-                    let (mon, _, _) = get_monitor_info_from_handle(hmon, ctx.dpi);
-                    ctx.ui.config.monitor_anchor_x = Some((mon.left + mon.right) / 2);
-                    ctx.ui.config.monitor_anchor_y = Some((mon.top + mon.bottom) / 2);
-                    let _ = config::save_config(&ctx.ui.config);
-                }
-                let (_, _, expand_up, align, rect, actual_dpi) =
-                    position_window(ctx.hwnd, &ctx.ui.config, ctx.dpi);
-                ctx.dpi = actual_dpi;
-                ctx.win_rect = rect;
-                ctx.ui.set_anchor(expand_up, align);
-                refresh_monitor_hz(ctx);
                 sync_timers(ctx);
             }
             UiEffect::SetFocusable(f) => {
@@ -1563,13 +1143,7 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
                 ctx.sys_ctrl.trigger_refresh();
                 ctx.perf.update_from_config(&ctx.ui.config);
                 ctx.ui.hardware = ctx.perf.profile(&ctx.ui.config);
-                let (_, _, expand_up, align, rect, actual_dpi) =
-                    position_window(ctx.hwnd, &ctx.ui.config, ctx.dpi);
-                ctx.dpi = actual_dpi;
-                ctx.win_rect = rect;
-                ctx.ui.set_anchor(expand_up, align);
-                refresh_monitor_hz(ctx);
-                sync_timers(ctx);
+                reposition(ctx, ctx.dpi);
             }
         }
     }
@@ -1656,81 +1230,6 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_MOUSEMOVE => {
             with_ctx(|ctx| {
-                if ctx.drag.armed {
-                    let mut pt = POINT::default();
-                    if GetCursorPos(&mut pt).is_ok() {
-                        let dx = pt.x - ctx.drag.start_cursor.x;
-                        let dy = pt.y - ctx.drag.start_cursor.y;
-                        if !ctx.drag.active
-                            && !ctx.ui.config.lock_position
-                            && !topbar::is_active(&ctx.ui.config)
-                            && (dx.abs() + dy.abs() > 5)
-                        {
-                            ctx.drag.active = true;
-                            ctx.ui.hover_open_at = None;
-                            // Detach Taskbar owner during free-drag across monitors
-                            sync_taskbar_owner(ctx);
-                        }
-                        if ctx.drag.active {
-                            let mut nx = ctx.drag.start_win_x + dx;
-                            let mut ny = ctx.drag.start_win_y + dy;
-                            let w = ctx.win_rect.right - ctx.win_rect.left;
-                            let h = ctx.win_rect.bottom - ctx.win_rect.top;
-                            let shift_held = GetAsyncKeyState(VK_SHIFT.0 as i32) < 0;
-                            if ctx.ui.config.magnetic_snap && !shift_held {
-                                let scale = (ctx.dpi / 96.0).max(1.0);
-                                let cap = ctx.ui.capsule_rect;
-                                let raw_cap_l = nx as f32 + cap.x * scale;
-                                let raw_cap_t = ny as f32 + cap.y * scale;
-                                let center_pt = POINT {
-                                    x: (raw_cap_l + cap.w * 0.5 * scale).round() as i32,
-                                    y: (raw_cap_t + cap.h * 0.5 * scale).round() as i32,
-                                };
-                                let (mon, work, mon_dpi) =
-                                    get_monitor_info_for_point(center_pt, ctx.dpi);
-                                let m_scale = (mon_dpi / 96.0).max(1.0);
-                                let mon_w_dip = ((mon.right - mon.left) as f32 / m_scale).max(320.0);
-                                let mon_h_dip = ((mon.bottom - mon.top) as f32 / m_scale).max(320.0);
-                                let work_b_dip = ((work.bottom - mon.top) as f32 / m_scale)
-                                    .clamp(120.0, mon_h_dip);
-                                let cap_l_dip = (raw_cap_l - mon.left as f32) / m_scale;
-                                let cap_t_dip = (raw_cap_t - mon.top as f32) / m_scale;
-                                let snap = crate::ui::compute_magnetic_snap(
-                                    cap_l_dip,
-                                    cap_t_dip,
-                                    cap.w,
-                                    cap.h,
-                                    mon_w_dip,
-                                    mon_h_dip,
-                                    work_b_dip,
-                                    24.0,
-                                );
-                                nx = mon.left
-                                    + (snap.left * m_scale - cap.x * scale).round() as i32;
-                                ny = mon.top
-                                    + (snap.top * m_scale - cap.y * scale).round() as i32;
-                            }
-                            if nx != ctx.win_rect.left || ny != ctx.win_rect.top {
-                                let _ = SetWindowPos(
-                                    ctx.hwnd,
-                                    HWND_TOPMOST,
-                                    nx,
-                                    ny,
-                                    0,
-                                    0,
-                                    SWP_NOSIZE | SWP_NOACTIVATE,
-                                );
-                                ctx.win_rect = RECT {
-                                    left: nx,
-                                    top: ny,
-                                    right: nx + w,
-                                    bottom: ny + h,
-                                };
-                            }
-                            return;
-                        }
-                    }
-                }
                 let (x, y) = mouse_xy(lparam, ctx.dpi);
                 let eff = ctx.ui.on_mouse_move(x, y);
                 apply_effects(ctx, eff);
@@ -1741,35 +1240,17 @@ unsafe extern "system" fn wnd_proc(
             let _ = SetCapture(hwnd);
             with_ctx(|ctx| {
                 let (x, y) = mouse_xy(lparam, ctx.dpi);
-                let (eff, can_drag) = ctx.ui.on_mouse_down(x, y);
+                let (eff, on_pill) = ctx.ui.on_mouse_down(x, y);
                 apply_effects(ctx, eff);
                 sync_timers(ctx);
-                if can_drag {
-                    let mut pt = POINT::default();
-                    let mut rc = RECT::default();
-                    if GetCursorPos(&mut pt).is_ok() && GetWindowRect(ctx.hwnd, &mut rc).is_ok() {
-                        // Keep the full height when the window is cut down to the Top Bar.
-                        let full_h = ctx.win_rect.bottom - ctx.win_rect.top;
-                        ctx.win_rect = RECT {
-                            bottom: rc.top + full_h,
-                            ..rc
-                        };
-                        ctx.drag = DragState {
-                            armed: true,
-                            active: false,
-                            start_cursor: pt,
-                            start_win_x: rc.left,
-                            start_win_y: rc.top,
-                        };
-                    }
-                }
+                ctx.pill_pressed = on_pill;
             });
             LRESULT(0)
         }
         WM_LBUTTONUP => {
             // Taken first: letting go of the capture clears it (WM_CAPTURECHANGED), and the click
             // below would be lost.
-            let drag = with_ctx(|ctx| std::mem::take(&mut ctx.drag)).unwrap_or_default();
+            let pressed = with_ctx(|ctx| std::mem::take(&mut ctx.pill_pressed)).unwrap_or(false);
             let _ = ReleaseCapture();
             with_ctx(|ctx| {
                 let (x, y) = mouse_xy(lparam, ctx.dpi);
@@ -1780,48 +1261,43 @@ unsafe extern "system" fn wnd_proc(
                 }
             });
             with_ctx(|ctx| {
-                if drag.armed {
-                    if drag.active {
-                        ctx.last_capsule_click = None;
-                        finalize_drag_drop(ctx);
-                    } else {
-                        let mut pt = POINT::default();
-                        let _ = GetCursorPos(&mut pt);
-                        let now = Instant::now();
-                        let is_dbl_click = ctx
-                            .last_capsule_click
-                            .map(|(prev_at, prev_pt, _)| {
-                                now.duration_since(prev_at)
-                                    <= std::time::Duration::from_millis(520)
-                                    && (pt.x - prev_pt.x).abs() <= 14
-                                    && (pt.y - prev_pt.y).abs() <= 14
-                            })
-                            .unwrap_or(false);
+                if pressed {
+                    let mut pt = POINT::default();
+                    let _ = GetCursorPos(&mut pt);
+                    let now = Instant::now();
+                    let is_dbl_click = ctx
+                        .last_capsule_click
+                        .map(|(prev_at, prev_pt, _)| {
+                            now.duration_since(prev_at)
+                                <= std::time::Duration::from_millis(520)
+                                && (pt.x - prev_pt.x).abs() <= 14
+                                && (pt.y - prev_pt.y).abs() <= 14
+                        })
+                        .unwrap_or(false);
 
-                        if is_dbl_click {
-                            let was_collapsed =
-                                ctx.last_capsule_click.map(|(_, _, c)| c).unwrap_or(false);
-                            ctx.last_capsule_click = None;
-                            if ctx.ui.media.has_session && !ctx.ui.show_studio() {
-                                notifications::activate_media_target(
-                                    &ctx.ui.media.raw_app_id,
-                                    &ctx.ui.media.app_name,
-                                    &ctx.ui.media.title,
-                                    &ctx.ui.media.artist,
-                                    &ctx.ui.media.album,
-                                    ctx.ui.media.is_playing,
-                                    ctx.ui.media.browser_tab_hint.clone(),
-                                );
-                                if was_collapsed && !ctx.ui.config.hover_to_open {
-                                    ctx.ui.expanded = false;
-                                    ctx.ui.dirty = true;
-                                }
+                    if is_dbl_click {
+                        let was_collapsed =
+                            ctx.last_capsule_click.map(|(_, _, c)| c).unwrap_or(false);
+                        ctx.last_capsule_click = None;
+                        if ctx.ui.media.has_session && !ctx.ui.show_studio() {
+                            notifications::activate_media_target(
+                                &ctx.ui.media.raw_app_id,
+                                &ctx.ui.media.app_name,
+                                &ctx.ui.media.title,
+                                &ctx.ui.media.artist,
+                                &ctx.ui.media.album,
+                                ctx.ui.media.is_playing,
+                                ctx.ui.media.browser_tab_hint.clone(),
+                            );
+                            if was_collapsed && !ctx.ui.config.hover_to_open {
+                                ctx.ui.expanded = false;
+                                ctx.ui.dirty = true;
                             }
-                        } else {
-                            let was_collapsed = !ctx.ui.expanded;
-                            ctx.last_capsule_click = Some((now, pt, was_collapsed));
-                            ctx.ui.on_pill_click();
                         }
+                    } else {
+                        let was_collapsed = !ctx.ui.expanded;
+                        ctx.last_capsule_click = Some((now, pt, was_collapsed));
+                        ctx.ui.on_pill_click();
                     }
                     return;
                 }
@@ -2122,6 +1598,14 @@ unsafe extern "system" fn wnd_proc(
                     ctx.ui.clock_ticked();
                     // Fallback for a missed shell-hook notice: one cheap read a second.
                     refresh_kbd(ctx, false);
+                } else if wparam.0 == TIMER_APPBAR_ID {
+                    ctx.appbar_checks = ctx.appbar_checks.saturating_sub(1);
+                    if topbar::is_kept() || ctx.appbar_checks == 0 {
+                        let _ = KillTimer(ctx.hwnd, TIMER_APPBAR_ID);
+                    } else {
+                        topbar::forget();
+                        reposition(ctx, ctx.dpi);
+                    }
                 } else if wparam.0 == TIMER_KBD_ID {
                     let _ = KillTimer(ctx.hwnd, TIMER_KBD_ID);
                     refresh_kbd(ctx, false);
@@ -2144,25 +1628,6 @@ unsafe extern "system" fn wnd_proc(
                         && ctx.ui.config.memory_mode != "performance"
                     {
                         ctx.pending_gpu_trim = true;
-                    }
-                } else if wparam.0 == TIMER_TOPMOST_ID
-                    && ctx.visible
-                    && !ctx.hidden_by_fullscreen
-                    && ctx.ui.expand_up
-                    && !ctx.drag.active
-                {
-                    ensure_above_taskbar(ctx.hwnd, false);
-                } else if wparam.0 == TIMER_TOPMOST_BURST_ID {
-                    if ctx.visible
-                        && !ctx.hidden_by_fullscreen
-                        && ctx.ui.expand_up
-                        && !ctx.drag.active
-                    {
-                        ensure_above_taskbar(ctx.hwnd, false);
-                    }
-                    ctx.topmost_burst_left = ctx.topmost_burst_left.saturating_sub(1);
-                    if ctx.topmost_burst_left == 0 {
-                        let _ = KillTimer(ctx.hwnd, TIMER_TOPMOST_BURST_ID);
                     }
                 } else if wparam.0 == TIMER_FULLSCREEN_ID {
                     check_fullscreen_state(ctx);
@@ -2204,8 +1669,7 @@ unsafe extern "system" fn wnd_proc(
                     ctx.visible = true;
                     ctx.hidden_by_fullscreen = false;
                 }
-                ensure_above_taskbar(ctx.hwnd, true);
-                arm_topmost_burst(ctx);
+                raise_topmost(ctx.hwnd);
                 ctx.ui.expanded = true;
                 ctx.ui.settings_open = false;
                 ctx.ui.audio_picker_open = false;
@@ -2219,13 +1683,6 @@ unsafe extern "system" fn wnd_proc(
             with_ctx(|ctx| {
                 if event == EVENT_SYSTEM_FOREGROUND {
                     check_fullscreen_state(ctx);
-                }
-                // Only re-seat above Shell_TrayWnd when bottom-docked (top-docked WS_EX_TOPMOST
-                // never needs forced SetWindowPos on every Alt+Tab!).
-                if ctx.visible && !ctx.hidden_by_fullscreen && !ctx.drag.active && ctx.ui.expand_up
-                {
-                    ensure_above_taskbar(ctx.hwnd, false);
-                    arm_topmost_burst(ctx);
                 }
             });
             LRESULT(0)
@@ -2261,8 +1718,7 @@ unsafe extern "system" fn wnd_proc(
                         ctx.ui.settings_open = false;
                         ctx.ui.audio_picker_open = false;
                     } else {
-                        ensure_above_taskbar(ctx.hwnd, true);
-                        arm_topmost_burst(ctx);
+                        raise_topmost(ctx.hwnd);
                     }
                     ctx.ui.dirty = true;
                     sync_timers(ctx);
@@ -2271,13 +1727,8 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_APP_TRAY_MENU => {
-            // CRITICAL: Drop APP_CTX borrow AND detach cross-process Taskbar owner BEFORE
-            // TrackPopupMenu enters its blocking modal loop (prevents explorer input-queue stalls).
+            // CRITICAL: Drop APP_CTX borrow BEFORE TrackPopupMenu enters its blocking modal loop.
             let (lang, anchor_pt) = with_ctx(|ctx| {
-                if !ctx.taskbar_owner.is_invalid() {
-                    set_window_owner(ctx.hwnd, HWND::default());
-                    ctx.taskbar_owner = HWND::default();
-                }
                 (
                     i18n::Lang::from_code(&ctx.ui.config.language),
                     ctx.pending_tray_pt.take(),
@@ -2285,7 +1736,6 @@ unsafe extern "system" fn wnd_proc(
             })
             .unwrap_or((i18n::Lang::En, None));
             let cmd = tray::show_context_menu(hwnd, lang, anchor_pt);
-            with_ctx(sync_taskbar_owner);
             if cmd != 0 {
                 let _ = PostMessageW(hwnd, WM_COMMAND, WPARAM(cmd as usize), LPARAM(0));
             }
@@ -2320,20 +1770,13 @@ unsafe extern "system" fn wnd_proc(
                         ctx.ui.expanded = true;
                         ctx.ui.settings_open = true;
                         ctx.ui.audio_picker_open = false;
-                        ensure_above_taskbar(ctx.hwnd, true);
-                        arm_topmost_burst(ctx);
+                        raise_topmost(ctx.hwnd);
                         ctx.ui.hardware = ctx.perf.profile(&ctx.ui.config);
                         ctx.ui.dirty = true;
                         sync_timers(ctx);
                     });
                 }
                 CMD_QUIT => {
-                    with_ctx(|ctx| {
-                        if !ctx.taskbar_owner.is_invalid() {
-                            set_window_owner(ctx.hwnd, HWND::default());
-                            ctx.taskbar_owner = HWND::default();
-                        }
-                    });
                     let _ = DestroyWindow(hwnd);
                 }
                 _ => {}
@@ -2342,29 +1785,14 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_CAPTURECHANGED => {
             with_ctx(|ctx| {
-                if ctx.drag.armed {
-                    let was_dragging = ctx.drag.active;
-                    ctx.drag = DragState::default();
-                    if was_dragging {
-                        finalize_drag_drop(ctx);
-                    }
-                }
+                ctx.pill_pressed = false;
             });
             LRESULT(0)
         }
         WM_DISPLAYCHANGE => {
             with_ctx(|ctx| {
-                if !ctx.drag.active {
-                    extend_dwm_glass_frame(ctx.hwnd);
-                    let (_, _, expand_up, align, rect, actual_dpi) =
-                        position_window(ctx.hwnd, &ctx.ui.config, ctx.dpi);
-                    ctx.dpi = actual_dpi;
-                    ctx.win_rect = rect;
-                    ctx.ui.set_anchor(expand_up, align);
-                    ctx.ui.dirty = true;
-                    refresh_monitor_hz(ctx);
-                    sync_timers(ctx);
-                }
+                extend_dwm_glass_frame(ctx.hwnd);
+                reposition(ctx, ctx.dpi);
             });
             LRESULT(0)
         }
@@ -2372,41 +1800,11 @@ unsafe extern "system" fn wnd_proc(
             let new_dpi = (wparam.0 & 0xFFFF) as f32;
             if new_dpi >= 72.0 {
                 with_ctx(|ctx| {
-                    if ctx.drag.armed || ctx.drag.active {
-                        // Never teleport or ping-pong DPI mid-drag; finalize_drag_drop applies target DPI on drop
-                        return;
-                    }
                     extend_dwm_glass_frame(ctx.hwnd);
-                    ctx.dpi = new_dpi;
-                    let (_, _, expand_up, align, rect, actual_dpi) =
-                        position_window(ctx.hwnd, &ctx.ui.config, new_dpi);
-                    ctx.dpi = actual_dpi;
-                    ctx.win_rect = rect;
-                    ctx.ui.set_anchor(expand_up, align);
-                    ctx.ui.dirty = true;
-                    refresh_monitor_hz(ctx);
-                    sync_timers(ctx);
+                    reposition(ctx, new_dpi);
                 });
             }
             LRESULT(0)
-        }
-        WM_WINDOWPOSCHANGED => {
-            with_ctx(|ctx| {
-                if ctx.visible
-                    && !ctx.hidden_by_fullscreen
-                    && ctx.ui.expand_up
-                    && !ctx.drag.active
-                    && ctx.last_topmost_bump.elapsed().as_millis() >= 100
-                    && is_taskbar_above(ctx.hwnd)
-                {
-                    ctx.last_topmost_bump = Instant::now();
-                    ensure_above_taskbar(ctx.hwnd, true);
-                    if ctx.topmost_burst_left == 0 {
-                        arm_topmost_burst(ctx);
-                    }
-                }
-            });
-            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         topbar::WM_APP_TOPBAR_CB => {
             // Shell AppBar notification (may arrive synchronously inside SHAppBarMessage):
@@ -2418,14 +1816,8 @@ unsafe extern "system" fn wnd_proc(
         }
         topbar::WM_APP_TOPBAR_RESEAT => {
             with_ctx(|ctx| {
-                if !ctx.drag.active && topbar::reseat() {
-                    let (_, _, expand_up, align, rect, actual_dpi) =
-                        position_window(ctx.hwnd, &ctx.ui.config, ctx.dpi);
-                    ctx.dpi = actual_dpi;
-                    ctx.win_rect = rect;
-                    ctx.ui.set_anchor(expand_up, align);
-                    ctx.ui.dirty = true;
-                    sync_timers(ctx);
+                if topbar::reseat() {
+                    reposition(ctx, ctx.dpi);
                 }
             });
             LRESULT(0)
@@ -2435,16 +1827,17 @@ unsafe extern "system" fn wnd_proc(
             // Tray host gone (Explorer has every icon) and Windows' banners back on.
             with_ctx(|ctx| ctx.shell_ctrl.shutdown());
             topbar::release();
-            set_window_owner(hwnd, HWND::default());
             PostQuitMessage(0);
             LRESULT(0)
         }
         _ => {
             let is_taskbar_created = with_ctx(|ctx| {
                 if ctx.wm_taskbar_created != 0 && msg == ctx.wm_taskbar_created {
-                    ctx.taskbar_owner = HWND::default();
                     ctx.tray.re_add();
-                    sync_timers(ctx);
+                    // A new Explorer knows no AppBar, and may announce itself before it keeps
+                    // one: reserve the bar's strip again until the work area leaves it free.
+                    ctx.appbar_checks = 30;
+                    let _ = SetTimer(ctx.hwnd, TIMER_APPBAR_ID, 1_000, None);
                     true
                 } else if ctx.wm_shellhook != 0 && msg == ctx.wm_shellhook {
                     if wparam.0 & 0x7FFF == HSHELL_LANGUAGE {
@@ -2587,8 +1980,8 @@ pub fn run() {
         DragAcceptFiles(hwnd, true);
     }
 
-    let (phys_w, phys_h, init_expand_up, init_align, init_rect, actual_dpi) =
-        position_window(hwnd, &initial_cfg, dpi);
+    let bar_k = initial_cfg.bar_size.clamp(BAR_SIZE_MIN, BAR_SIZE_MAX);
+    let (phys_w, phys_h, init_rect, actual_dpi) = position_window(hwnd, dpi, bar_k, true);
     let init_hz = perf::detect_monitor_refresh_hz_for_window(hwnd);
     if init_hz != perf_state.detected_refresh_hz {
         perf_state.detected_refresh_hz = init_hz;
@@ -2617,7 +2010,7 @@ pub fn run() {
         let _ = RegisterRawInputDevices(&rids, std::mem::size_of::<RAWINPUTDEVICE>() as u32);
     }
 
-    // Event-driven foreground & shell-menu hooks (<1ms fullscreen auto-hide & taskbar topmost!)
+    // Event-driven foreground & shell-menu hooks (<1ms fullscreen auto-hide!)
     let fg_hook = unsafe {
         SetWinEventHook(
             EVENT_SYSTEM_FOREGROUND,
@@ -2677,8 +2070,7 @@ pub fn run() {
         audio_devices_latest.clone(),
     );
 
-    let mut ui_state = UiState::new(initial_cfg.clone(), hw_profile);
-    ui_state.set_anchor(init_expand_up, init_align);
+    let ui_state = UiState::new(initial_cfg.clone(), hw_profile);
     let wm_taskbar_created = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
     // Keyboard language changes (Alt+Shift, Win+Space, any app) for the Top Bar pill.
     let wm_shellhook = unsafe {
@@ -2730,7 +2122,7 @@ pub fn run() {
             last_device_hud_at: Instant::now() - std::time::Duration::from_secs(5),
             prev_bt_names: Vec::new(),
             pending_drag_out_path: None,
-            drag: DragState::default(),
+            pill_pressed: false,
             last_capsule_click: None,
             click_through: true,
             cursor_in_halo: false,
@@ -2741,12 +2133,9 @@ pub fn run() {
             last_raw_input_at: Instant::now() - std::time::Duration::from_secs(1),
             hover_guard_ms: 0,
             studio_timer_on: false,
-            topmost_timer_on: false,
-            topmost_burst_left: 0,
-            last_topmost_bump: Instant::now() - std::time::Duration::from_secs(1),
-            taskbar_owner: HWND::default(),
             wm_taskbar_created,
             wm_shellhook,
+            appbar_checks: 0,
             fullscreen_timer_on: false,
             clock_timer_on: false,
             clock_timer_fast: false,
@@ -2776,7 +2165,7 @@ pub fn run() {
     unsafe {
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     }
-    ensure_above_taskbar(hwnd, true);
+    raise_topmost(hwnd);
 
     // Demand-driven 0%-idle-CPU / 240Hz-native GPU event loop!
     let mut renderer_opt = Some(renderer);
@@ -2807,10 +2196,6 @@ pub fn run() {
         APP_CTX.with(|cell| {
             if let Some(ctx) = cell.borrow_mut().as_mut() {
                 if let Some(p) = ctx.pending_drag_out_path.take() {
-                    if !ctx.taskbar_owner.is_invalid() {
-                        set_window_owner(ctx.hwnd, HWND::default());
-                        ctx.taskbar_owner = HWND::default();
-                    }
                     drag_out_path = Some(p);
                 }
                 if ctx.pending_gpu_trim {
@@ -2878,6 +2263,17 @@ pub fn run() {
                     return;
                 };
                 renderer.resize(target_pw, target_ph, ctx.dpi);
+                // The bar's size changed in Settings: drawn at once, its strip reserved again
+                // once the slider is let go.
+                if let Some(l) = topbar::layout() {
+                    let k = ctx.ui.bar_size();
+                    let dragging = ctx.ui.bar_size_dragging();
+                    if l.k != k || (!dragging && topbar::reserved_k() != Some(k)) {
+                        let (_, _, rect, _) = position_window(ctx.hwnd, ctx.dpi, k, !dragging);
+                        ctx.win_rect = rect;
+                        ctx.ui.dirty = true;
+                    }
+                }
                 let bar_spec = topbar::layout().map(|l| BarSpec {
                     x: l.bar_x,
                     y: l.bar_y,
@@ -2901,6 +2297,12 @@ pub fn run() {
                     y: l.bar_y,
                     w: l.bar_w,
                     h: l.bar_h,
+                });
+                ctx.ui.bar_edges = topbar::layout().map(|l| RectF {
+                    x: -l.offset_x,
+                    y: l.bar_y - topbar::MARGIN_TOP * l.k,
+                    w: l.bar_w + topbar::MARGIN_X * l.k * 2.0,
+                    h: l.bar_h + (topbar::MARGIN_TOP + topbar::MARGIN_BOTTOM) * l.k,
                 });
                 renderer.set_bar(bar_spec);
 
@@ -3063,7 +2465,6 @@ pub fn run() {
                 let _ = ReleaseCapture();
             }
             let _ = system::start_file_drag_out(&path);
-            with_ctx(sync_taskbar_owner);
         }
 
         unsafe {
@@ -3131,61 +2532,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn clamp_window_keeps_canvas_strictly_inside_target_monitor_in_triple_display() {
-        // 3-monitor horizontal layout: Left [-1920..0], Primary [0..1920], Right [1920..3840]
-        let left_mon = RECT {
-            left: -1920,
-            top: 0,
-            right: 0,
-            bottom: 1080,
-        };
-        let primary_mon = RECT {
-            left: 0,
-            top: 0,
-            right: 1920,
-            bottom: 1080,
-        };
-        let upper_primary = RECT {
-            left: 0,
-            top: -1080,
-            right: 1920,
-            bottom: 0,
-        };
-
-        // Top-edge 2px bleed above primary_mon MUST clamp strictly to mon.top (0) so it never touches upper_primary
-        assert_eq!(
-            clamp_window_to_monitor(640, -2, 640, 460, primary_mon),
-            (640, 0)
-        );
-        // Dragging near bezel on left monitor must not spill onto primary monitor
-        assert_eq!(
-            clamp_window_to_monitor(-300, 10, 640, 460, left_mon),
-            (-640, 10)
-        );
-        // Dragging past left edge of left monitor clamps to -1920
-        assert_eq!(
-            clamp_window_to_monitor(-1950, 700, 640, 460, left_mon),
-            (-1920, 620)
-        );
-        // Negative-Y upper monitor stays inside [-1080..0]
-        assert_eq!(
-            clamp_window_to_monitor(640, -1090, 640, 460, upper_primary),
-            (640, -1080)
-        );
-        // Narrow portrait monitor (e.g. 600px < 640px canvas) centers safely without panicking
-        let narrow = RECT {
-            left: 1920,
-            top: 0,
-            right: 2520,
-            bottom: 1080,
-        };
-        assert_eq!(
-            clamp_window_to_monitor(2000, -10, 640, 460, narrow),
-            (1900, 0)
-        );
-    }
-
-    #[test]
     fn single_instance_mutex_blocks_second_acquire_until_dropped() {
         let name = w!("Local\\Rustamic_Test_SingleInstance_Mutex_Unit");
         let first = SingleInstanceGuard::acquire_named(name);
@@ -3201,82 +2547,5 @@ mod tests {
             after_drop.is_some(),
             "mutex must be re-acquirable after first instance exits"
         );
-    }
-
-    #[test]
-    fn taskbar_class_matcher_identifies_primary_and_secondary_taskbars() {
-        assert!(is_taskbar_class("Shell_TrayWnd"));
-        assert!(is_taskbar_class("Shell_SecondaryTrayWnd"));
-        assert!(!is_taskbar_class("Windows.UI.Core.CoreWindow"));
-        assert!(!is_taskbar_class("DynamicRustNativeIsland"));
-        assert!(!is_taskbar_class(""));
-    }
-
-    #[test]
-    fn popup_window_can_attach_and_detach_taskbar_owner() {
-        use windows::Win32::UI::WindowsAndMessaging::GW_OWNER;
-
-        unsafe {
-            let Ok(taskbar) = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) else {
-                return;
-            };
-            if taskbar.is_invalid() {
-                return;
-            }
-            let hinst = GetModuleHandleW(None).unwrap_or_default();
-            let Ok(popup) = CreateWindowExW(
-                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-                w!("STATIC"),
-                PCWSTR::null(),
-                WS_POPUP,
-                0,
-                0,
-                16,
-                16,
-                None,
-                None,
-                hinst,
-                None,
-            ) else {
-                return;
-            };
-            set_window_owner(popup, taskbar);
-            let actual_owner = GetWindow(popup, GW_OWNER).unwrap_or_default();
-            assert_eq!(
-                actual_owner, taskbar,
-                "WS_POPUP must accept Shell_TrayWnd as GWLP_HWNDPARENT owner"
-            );
-            set_window_owner(popup, HWND::default());
-            let detached_owner = GetWindow(popup, GW_OWNER).unwrap_or_default();
-            assert!(
-                detached_owner.is_invalid(),
-                "detaching owner must clear GW_OWNER cleanly"
-            );
-            let _ = DestroyWindow(popup);
-        }
-    }
-
-    #[test]
-    fn taskbar_left_pill_sits_centered_inside_48px_taskbar_without_overhang() {
-        let mon = RECT {
-            left: 0,
-            top: 0,
-            right: 1920,
-            bottom: 1080,
-        };
-        let taskbar_h = 48;
-        let pill_h = 36;
-        let phys_w = CANVAS_W as i32;
-        let phys_h = CANVAS_H as i32;
-        let bottom_anchor = (CANVAS_H - BOTTOM_PAD) as i32;
-        let taskbar_top = mon.bottom - taskbar_h;
-        let pill_bottom = taskbar_top + (taskbar_h + pill_h) / 2;
-        let raw_y = pill_bottom - bottom_anchor;
-        let (_fx, fy) = clamp_window_to_monitor(mon.left, raw_y, phys_w, phys_h, mon);
-
-        let actual_bottom = fy + bottom_anchor;
-        let actual_top = actual_bottom - pill_h;
-        assert_eq!(actual_top - taskbar_top, 6, "6px top margin inside taskbar");
-        assert_eq!(mon.bottom - actual_bottom, 6, "6px bottom margin inside taskbar");
     }
 }

@@ -140,6 +140,11 @@ impl Drop for ComInitGuard {
     }
 }
 
+/// The device's name as Windows shows it ("Microphone Array (Realtek Audio)").
+pub(crate) fn device_name(device: &IMMDevice) -> String {
+    read_device_props(device).0
+}
+
 fn read_device_props(device: &IMMDevice) -> (String, bool) {
     let Ok(store) = (unsafe { device.OpenPropertyStore(STGM_READ) }) else {
         return (String::new(), false);

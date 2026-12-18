@@ -1,4 +1,5 @@
 use crate::backdrop::CompositionBackdrop;
+use crate::ui::BarBlock;
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
@@ -13,6 +14,7 @@ use windows::Win32::Graphics::Direct2D::Common::{
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateDevice, ID2D1Bitmap, ID2D1Bitmap1, ID2D1BitmapBrush, ID2D1Device, ID2D1DeviceContext,
     ID2D1Factory, ID2D1Factory1, ID2D1Geometry, ID2D1GradientStopCollection, ID2D1LinearGradientBrush,
+    ID2D1PathGeometry,
     ID2D1RadialGradientBrush, ID2D1RenderTarget, ID2D1SolidColorBrush,
     D2D1_BITMAP_BRUSH_PROPERTIES, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
     D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
@@ -317,6 +319,10 @@ pub struct NativeRenderer {
     panel_hold: std::time::Duration,
     /// Top Bar mode: full-width glass bar drawn behind the Island + horizontal Island shift (DIPs).
     bar: Option<BarSpec>,
+    /// The split looks' glass blocks (canvas DIPs), drawn in place of the one bubble.
+    bar_blocks: Vec<BarBlock>,
+    /// Soft blocks' shape and edge line, as last built (window DIPs).
+    soft_paths: Vec<(BarBlock, ID2D1PathGeometry, ID2D1PathGeometry)>,
     bar_brushes: Option<CapsuleBrushCache>,
     island_dx: f32,
     /// Region cleared by the current frame's `begin_frame` (`None` = whole surface).
@@ -785,6 +791,8 @@ impl NativeRenderer {
                 present_interval: 1,
                 panel_hold: std::time::Duration::from_millis(16),
                 bar: None,
+                bar_blocks: Vec::new(),
+                soft_paths: Vec::new(),
                 bar_brushes: None,
                 island_dx: 0.0,
                 ink: Rgba::new(1.0, 1.0, 1.0, 1.0),
@@ -910,6 +918,13 @@ impl NativeRenderer {
         }
     }
 
+    /// The split looks' glass blocks (canvas DIPs), or none for the one long bubble.
+    pub fn set_bar_blocks(&mut self, blocks: &[BarBlock]) {
+        if self.bar_blocks != blocks {
+            self.bar_blocks = blocks.to_vec();
+        }
+    }
+
     /// Draws the Top Bar bubble (clipped to the region cleared this frame) with the same album-art
     /// ambient tint as the Island, then switches the device context into the shifted Island space.
     /// Must be called right after `begin_frame`, before any Island drawing.
@@ -942,14 +957,21 @@ impl NativeRenderer {
         let Some(b) = self.bar.clone() else {
             self.island_dx = 0.0;
             if let Some(ref mut bd) = self.backdrop {
-                bd.update_bar(None, scale);
+                bd.update_bar(&[]);
             }
             return;
+        };
+        let blocks: Vec<BarBlock> = if self.bar_blocks.is_empty() {
+            let one = BarBlock { x: b.x, y: b.y, w: b.w, h: b.h, r: b.r, ..BarBlock::default() };
+            vec![one]
+        } else {
+            self.bar_blocks.iter().map(|k| k.placed(b.island_dx, 1.0)).collect()
         };
         if let Some(ref mut bd) = self.backdrop {
             let frosted = preset_blurs(&b.preset);
             bd.set_frosted_mode(frosted);
-            bd.update_bar(Some((b.x, b.y, b.w, b.h, b.r)), scale);
+            let px: Vec<BarBlock> = blocks.iter().map(|k| k.placed(0.0, scale)).collect();
+            bd.update_bar(&px);
         }
         unsafe {
             if let Some(c) = clip {
@@ -961,20 +983,22 @@ impl NativeRenderer {
         }
         // Separate brush cache so bar & Island (different opacities) never thrash each other.
         std::mem::swap(&mut self.capsule_brushes, &mut self.bar_brushes);
-        self.draw_liquid_capsule(
-            b.x,
-            b.y,
-            b.w,
-            b.h,
-            b.r,
-            &b.preset,
-            b.glass_alpha,
-            b.specular,
-            b.shadow,
-            false,
-            ambient_art,
-            ambient_opacity,
-        );
+        for k in &blocks {
+            let (x, y, w, h) = k.rounded();
+            let soft = if k.soft { self.soft_path_of(k) } else { None };
+            let shape = soft.as_ref().map(|(fill, edge)| (fill, edge));
+            self.draw_glass(
+                (x, y, w, h, k.r),
+                shape,
+                &b.preset,
+                b.glass_alpha,
+                b.specular,
+                b.shadow,
+                false,
+                ambient_art,
+                ambient_opacity,
+            );
+        }
         std::mem::swap(&mut self.capsule_brushes, &mut self.bar_brushes);
         unsafe {
             if clip.is_some() {
@@ -983,6 +1007,24 @@ impl NativeRenderer {
             self.island_dx = b.island_dx;
             self.dc.SetTransform(&translation(b.island_dx));
         }
+    }
+
+    /// A soft block's shape and edge line (window DIPs), built once while it keeps its place.
+    fn soft_path_of(&mut self, k: &BarBlock) -> Option<(ID2D1Geometry, ID2D1Geometry)> {
+        let cached = self.soft_paths.iter().find(|(b, _, _)| b == k);
+        let (fill, edge) = match cached {
+            Some((_, f, e)) => (f.clone(), e.clone()),
+            None => {
+                let factory: ID2D1Factory = self.d2d_factory.cast().ok()?;
+                let fill = crate::barshape::soft_path(&factory, k, false).ok()?;
+                let edge = crate::barshape::soft_path(&factory, k, true).ok()?;
+                // The blocks of one frame at most (they move every frame while they slide).
+                self.soft_paths.truncate(2);
+                self.soft_paths.insert(0, (*k, fill.clone(), edge.clone()));
+                (fill, edge)
+            }
+        };
+        Some((fill.cast().ok()?, edge.cast().ok()?))
     }
 
     /// Clips drawing to the region cleared this frame (window DIPs), so overlays outside the
@@ -2137,6 +2179,34 @@ impl NativeRenderer {
         ambient_art: Option<&DecodedArt>,
         ambient_opacity: f32,
     ) {
+        self.draw_glass(
+            (x, y, w, h, r),
+            None,
+            preset,
+            glass_alpha,
+            specular,
+            shadow_intensity,
+            is_studio,
+            ambient_art,
+            ambient_opacity,
+        );
+    }
+
+    /// `draw_liquid_capsule` in the rounded rect `(x, y, w, h, r)`, or in `shape` (its fill and its
+    /// edge line) when given: the rect is then only where the light falls.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_glass(
+        &mut self,
+        (x, y, w, h, r): (f32, f32, f32, f32, f32),
+        shape: Option<(&ID2D1Geometry, &ID2D1Geometry)>,
+        preset: &str,
+        glass_alpha: f32,
+        specular: f32,
+        shadow_intensity: f32,
+        is_studio: bool,
+        ambient_art: Option<&DecodedArt>,
+        ambient_opacity: f32,
+    ) {
         let rad = r.min(w * 0.5).min(h * 0.5).max(0.0);
 
         // 1. 6-layer cubic-feathered Gaussian drop shadow (33% fewer GPU fills than 9-layer, silky smooth!)
@@ -2189,6 +2259,15 @@ impl NativeRenderer {
             radiusY: rad,
         };
 
+        // The fills and lines below in the rounded rect, or in the given shape.
+        macro_rules! fill {
+            ($brush:expr) => {
+                match shape {
+                    Some((geo, _)) => self.dc.FillGeometry(geo, $brush, None),
+                    None => self.dc.FillRoundedRectangle(&rr, $brush),
+                }
+            };
+        }
         unsafe {
             // 2. Base glass gradient fill (reusing cached brush — 0 COM alloc!)
             if let Some(ref brush) = cache.base {
@@ -2197,7 +2276,7 @@ impl NativeRenderer {
                     x: x + w * if is_liquid { 0.12 } else { 0.35 },
                     y: y + h,
                 });
-                self.dc.FillRoundedRectangle(&rr, brush);
+                fill!(brush);
             }
 
             // 3. Subtle translucent music video / album artwork sheen inside the glass capsule
@@ -2229,12 +2308,12 @@ impl NativeRenderer {
                         };
                         bg_brush.SetTransform(&mat);
                         bg_brush.SetOpacity(bg_op);
-                        self.dc.FillRoundedRectangle(&rr, bg_brush);
+                        fill!(bg_brush);
 
                         if let Some(scrim) = cache.scrim.as_ref().filter(|_| !is_crystal) {
                             scrim.SetStartPoint(D2D_POINT_2F { x, y });
                             scrim.SetEndPoint(D2D_POINT_2F { x, y: y + h });
-                            self.dc.FillRoundedRectangle(&rr, scrim);
+                            fill!(scrim);
                         }
                     } else {
                         let tint = art.tint;
@@ -2246,7 +2325,7 @@ impl NativeRenderer {
                             brush.SetCenter(D2D_POINT_2F { x: x + w * 0.22, y: y + h * 0.38 });
                             brush.SetRadiusX(w * 0.65);
                             brush.SetRadiusY(h * 0.85);
-                            self.dc.FillRoundedRectangle(&rr, &brush);
+                            fill!(&brush);
                         }
                     }
                 }
@@ -2258,14 +2337,14 @@ impl NativeRenderer {
                     brush.SetCenter(D2D_POINT_2F { x: x + w * 0.5, y: y - h * 0.06 });
                     brush.SetRadiusX(w * 0.62);
                     brush.SetRadiusY((h * 0.52).max(22.0));
-                    self.dc.FillRoundedRectangle(&rr, brush);
+                    fill!(brush);
                 }
 
                 if let Some(ref brush) = cache.caustic {
                     brush.SetCenter(D2D_POINT_2F { x: x + w * 0.5, y: y + h + h * 0.14 });
                     brush.SetRadiusX(w * 0.56);
                     brush.SetRadiusY((h * 0.52).max(20.0));
-                    self.dc.FillRoundedRectangle(&rr, brush);
+                    fill!(brush);
                 }
 
                 if let Some(ref brush) = cache.cap_fresnel {
@@ -2275,11 +2354,11 @@ impl NativeRenderer {
                     brush.SetRadiusY(ry);
                     for cap_x in [x + 2.0, x + w - 2.0] {
                         brush.SetCenter(D2D_POINT_2F { x: cap_x, y: y + h * 0.52 });
-                        self.dc.FillRoundedRectangle(&rr, brush);
+                        fill!(brush);
                     }
                 }
 
-                if let Some(ref brush) = cache.inner_bevel {
+                if let Some(brush) = cache.inner_bevel.as_ref().filter(|_| shape.is_none()) {
                     let inner_rr = D2D1_ROUNDED_RECT {
                         rect: D2D_RECT_F {
                             left: x + 2.2,
@@ -2295,7 +2374,7 @@ impl NativeRenderer {
                     self.dc.DrawRoundedRectangle(&inner_rr, brush, 1.6, None);
                 }
 
-                if is_liquid {
+                if is_liquid && shape.is_none() {
                     let outer_rr = D2D1_ROUNDED_RECT {
                         rect: D2D_RECT_F {
                             left: x - 0.5,
@@ -2313,12 +2392,11 @@ impl NativeRenderer {
                 if let Some(ref brush) = cache.rim {
                     brush.SetStartPoint(D2D_POINT_2F { x, y });
                     brush.SetEndPoint(D2D_POINT_2F { x: x + w, y: y + h });
-                    self.dc.DrawRoundedRectangle(
-                        &rr,
-                        brush,
-                        if is_liquid { 1.35 } else { 1.15 },
-                        None,
-                    );
+                    let stroke = if is_liquid { 1.35 } else { 1.15 };
+                    match shape {
+                        Some((_, edge)) => self.dc.DrawGeometry(edge, brush, stroke, None),
+                        None => self.dc.DrawRoundedRectangle(&rr, brush, stroke, None),
+                    }
                 }
             }
         }

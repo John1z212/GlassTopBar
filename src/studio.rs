@@ -26,9 +26,13 @@ const SHADES_H: f32 = 116.0;
 const FONT_COLS: usize = 2;
 const FONT_LINE_H: f32 = 30.0;
 const FONT_LIST_H: f32 = FONT_LINE_H * 7.0;
-/// Order row: pills on one line (more than that go on the next), and the height of a line.
+/// Order row: pills on one line of a side (more go on the next), the height of a line, and the
+/// room for a side's name above its pills.
 const ORDER_PER_LINE: usize = 8;
 const ORDER_LINE_H: f32 = 51.0;
+const ORDER_SIDE_HEAD: f32 = 18.0;
+/// How fast the order row's pills slide to their new place (per second).
+const ORDER_SPRING: f32 = 18.0;
 
 /// Where the rows go and how they are written.
 #[derive(Clone, Copy)]
@@ -370,18 +374,33 @@ impl UiState {
         self.dirty = true;
     }
 
-    /// The pill held in the order row follows the cursor; the bar is rearranged as soon as it is
-    /// over another place.
+    /// The pill held in the order row follows the cursor and takes the place it is over (the
+    /// nearest side when it is between them), the others making room; the bar is rearranged at
+    /// once.
     pub(super) fn drag_bar_pill(&mut self, x: f32, y: f32) {
-        if let Some(pill) = self.order_drag {
-            let s = self.order_strip;
-            let lines = crate::config::BAR_PILLS.len().div_ceil(ORDER_PER_LINE);
-            let col = ((x - s.x) / s.w.max(1.0) * ORDER_PER_LINE as f32).max(0.0) as usize;
-            let line = ((y - s.y) / ORDER_LINE_H).max(0.0) as usize;
-            let to = line.min(lines - 1) * ORDER_PER_LINE + col.min(ORDER_PER_LINE - 1);
-            self.order_moved |= self.config.move_bar_pill(pill, to);
-            self.dirty = true;
-        }
+        let Some(pill) = self.order_drag else {
+            return;
+        };
+        let zones = self.order_zones;
+        let off = |z: &RectF| if y < z.y { z.y - y } else { (y - (z.y + z.h)).max(0.0) };
+        let sides: &[usize] = if pill == P_MUSIC { &[0, 1, 2] } else { &[0, 2] };
+        let Some(&side) = sides.iter().min_by(|&&a, &&b| off(&zones[a]).total_cmp(&off(&zones[b]))) else {
+            return;
+        };
+        let z = zones[side];
+        let slot = z.w.max(1.0) / ORDER_PER_LINE as f32;
+        let lines = (z.h / ORDER_LINE_H).round().max(1.0);
+        let line = ((y - z.y) / ORDER_LINE_H).floor().clamp(0.0, lines - 1.0) as usize;
+        let col = ((x - z.x) / slot).floor().clamp(0.0, ORDER_PER_LINE as f32 - 1.0) as usize;
+        // Before the pill now at that place (the saved order may also hold the Island there).
+        let shown: Vec<usize> = self.bar_groups_shown()[side].iter().copied().filter(|&i| i != pill).collect();
+        let saved: Vec<usize> = self.config.bar_groups()[side].iter().copied().filter(|&i| i != pill).collect();
+        let at = shown
+            .get(line * ORDER_PER_LINE + col)
+            .and_then(|b| saved.iter().position(|i| i == b))
+            .unwrap_or(saved.len());
+        self.order_moved |= self.config.move_bar_pill(pill, side, at);
+        self.dirty = true;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -547,25 +566,6 @@ impl UiState {
             y = self.row_slider(r, c, y, tr.auto_collapse_title, sub, s, FieldId::AutoCollapse, "ms");
         }
 
-        // A floating island only: the Top Bar is docked, so none of this applies to it.
-        if !self.bar_mode {
-            let pos = self.config.dock_position.clone();
-            let pill = |label, id: &'static str| (label, pos == id, WidgetAction::SetDockPosition(id));
-            let pills = [
-                pill(tr.align_taskbar, "taskbar-left"),
-                pill(tr.align_center, "top-center"),
-                pill(tr.align_left, "top-left"),
-                pill(tr.align_right, "top-right"),
-            ];
-            y = self.row_pills(r, c, y, tr.align_title, tr.align_sub, &pills);
-            let on = self.config.auto_hide_edge;
-            let act = WidgetAction::ToggleAutoHideEdge;
-            y = self.row_toggle(r, c, y, tr.auto_hide_edge_title, tr.auto_hide_edge_sub, on, act);
-            let on = self.config.magnetic_snap;
-            let act = toggle(|c| &mut c.magnetic_snap);
-            y = self.row_toggle(r, c, y, tr.magnetic_snap_title, tr.magnetic_snap_sub, on, act);
-        }
-
         let on = self.config.fullscreen_auto_hide;
         let act = toggle(|c| &mut c.fullscreen_auto_hide);
         y = self.row_toggle(r, c, y, tr.fullscreen_hide_title, tr.fullscreen_hide_sub, on, act);
@@ -693,6 +693,16 @@ impl UiState {
         let shown = |on: bool| if on { tr.clock_shown } else { tr.clock_hidden };
 
         if bar {
+            let pills: Vec<(&str, bool, WidgetAction)> = BAR_STYLES
+                .iter()
+                .zip(tr.bar_styles)
+                .map(|(&id, label)| (label, self.config.bar_style == id, WidgetAction::SetBarStyle(id)))
+                .collect();
+            y = self.row_pills(r, c, y, tr.bar_style_title, tr.bar_style_sub, &pills);
+            let pct = (self.bar_size() * 100.0).round();
+            let sub = i18n::bar_size_sub(lang, pct);
+            let s = (SliderId::BarSize, pct, BAR_SIZE_MIN * 100.0, BAR_SIZE_MAX * 100.0);
+            y = self.row_slider(r, c, y, tr.bar_size_title, &sub, s, FieldId::BarSize, "%");
             y = self.row_order(r, c, y, lang);
         }
         let mut pills = vec![("24h", self.config.clock_24h, toggle(|c| &mut c.clock_24h))];
@@ -1258,38 +1268,80 @@ impl UiState {
         self.widgets.push(HitItem { rect, action: WidgetAction::Look(LookAct::Add) });
     }
 
-    /// The Top Bar's right-side pills as they are placed, to drag into another order. Hidden ones
-    /// are dim.
+    /// The Top Bar's pills as they are placed (left side, middle, right side), to drag into
+    /// another order or side; hidden ones are dim. The one held follows the cursor while the
+    /// others slide aside to show where it goes.
     fn row_order(&mut self, r: &mut NativeRenderer, c: &Rows, y: f32, lang: Lang) -> f32 {
-        let lines = crate::config::BAR_PILLS.len().div_ceil(ORDER_PER_LINE) as f32;
-        let h = 51.0 + lines * ORDER_LINE_H;
-        if !c.hidden(y, h) {
-            let tr = i18n::tr(lang);
-            self.row_card(r, c, y, h, tr.order_title, tr.order_sub, c.w - 24.0);
-            let order = self.config.bar_pill_order();
-            self.order_strip = RectF { x: c.x + 10.0, y: y + 46.0, w: c.w - 20.0, h: lines * ORDER_LINE_H };
-            let strip = self.order_strip;
-            let slot = strip.w / ORDER_PER_LINE as f32;
-            let (w, h) = (slot - 5.0, ORDER_LINE_H - 5.0);
-            let held = self.order_drag;
-            for (i, pill) in order.into_iter().enumerate() {
+        let groups = self.bar_groups_shown();
+        let lines = |z: usize| if z == 1 { 1 } else { groups[z].len().div_ceil(ORDER_PER_LINE).max(1) };
+        let side_h = |z: usize| ORDER_SIDE_HEAD + lines(z) as f32 * ORDER_LINE_H;
+        let h = 46.0 + side_h(0) + side_h(1) + side_h(2) + 4.0;
+        if c.hidden(y, h) {
+            self.order_anim = [None; BAR_PILLS.len()];
+            return y + h + ROW_GAP;
+        }
+        let tr = i18n::tr(lang);
+        self.row_card(r, c, y, h, tr.order_title, tr.order_sub, c.w - 24.0);
+        let (x0, w) = (c.x + 10.0, c.w - 20.0);
+        let slot = w / ORDER_PER_LINE as f32;
+        let (cw, ch) = (slot - 5.0, ORDER_LINE_H - 5.0);
+        let held = self.order_drag;
+        // The Island stays in the middle of the one long bubble.
+        let locked = self.config.bar_style == "one";
+        let now = Instant::now();
+        let dt = self.order_anim_at.map_or(0.0, |t| now.duration_since(t).as_secs_f32()).min(0.05);
+        let k = 1.0 - (-dt * ORDER_SPRING).exp();
+        let mut sliding = false;
+        let mut zy = y + 46.0;
+        for z in 0..3 {
+            let size = 10.0 * c.fscale;
+            let name = [tr.order_left, tr.order_middle, tr.order_right][z];
+            r.draw_text(name, x0 + 2.0, zy, w, ORDER_SIDE_HEAD - 2.0, c.family, size, 600, white(0.55), TextAlign::Left, c.crisp);
+            let strip = RectF { x: x0, y: zy + ORDER_SIDE_HEAD, w, h: lines(z) as f32 * ORDER_LINE_H };
+            let a = if z == 1 && locked { 0.02 } else { 0.045 };
+            r.fill_rounded_rect(strip.x - 3.0, strip.y - 3.0, strip.w + 6.0, strip.h + 1.0, 14.0, white(a));
+            self.order_zones[z] = strip;
+            for (i, &pill) in groups[z].iter().enumerate() {
+                // Relative to the row, so scrolling the page doesn't slide them.
+                let to = (
+                    strip.x - c.x + (i % ORDER_PER_LINE) as f32 * slot + 2.5,
+                    strip.y - y + (i / ORDER_PER_LINE) as f32 * ORDER_LINE_H,
+                );
+                let (px, py) = match self.order_anim[pill] {
+                    Some((ax, ay)) => {
+                        let step = |a: f32, b: f32| if (b - a).abs() < 0.3 { b } else { a + (b - a) * k };
+                        (step(ax, to.0), step(ay, to.1))
+                    }
+                    None => to,
+                };
+                sliding |= (px, py) != to;
+                self.order_anim[pill] = Some((px, py));
                 if held != Some(pill) {
-                    let x = strip.x + (i % ORDER_PER_LINE) as f32 * slot + 2.5;
-                    let y = strip.y + (i / ORDER_PER_LINE) as f32 * ORDER_LINE_H;
-                    self.order_chip(r, c, pill, RectF { x, y, w, h }, tr.order_names[pill]);
+                    let fixed = locked && pill == P_MUSIC;
+                    let rect = RectF { x: c.x + px, y: y + py, w: cw, h: ch };
+                    self.order_chip(r, c, pill, rect, tr.order_names[pill], fixed);
                 }
             }
-            // The one held is over the others, under the cursor.
-            if let Some(pill) = held {
-                let x = (self.mouse_x - w * 0.5).clamp(strip.x, strip.x + strip.w - w);
-                let y = (self.mouse_y - h * 0.5).clamp(strip.y, strip.y + (lines - 1.0) * ORDER_LINE_H);
-                self.order_chip(r, c, pill, RectF { x, y, w, h }, tr.order_names[pill]);
-            }
+            zy += side_h(z);
+        }
+        // The one held is over the others, under the cursor; let go, it slides into its place.
+        if let Some(pill) = held {
+            let hx = (self.mouse_x - cw * 0.5).clamp(x0, x0 + w - cw);
+            let hy = (self.mouse_y - ch * 0.5).clamp(y + 46.0, y + h - ch - 4.0);
+            self.order_anim[pill] = Some((hx - c.x, hy - y));
+            self.order_chip(r, c, pill, RectF { x: hx, y: hy, w: cw, h: ch }, tr.order_names[pill], false);
+        }
+        if sliding {
+            self.order_anim_at = Some(now);
+            self.draw_again = true;
+        } else {
+            self.order_anim_at = None;
         }
         y + h + ROW_GAP
     }
 
-    fn order_chip(&mut self, r: &mut NativeRenderer, c: &Rows, pill: usize, rect: RectF, name: &str) {
+    /// One pill of the order row (`fixed`: it can't be moved now).
+    fn order_chip(&mut self, r: &mut NativeRenderer, c: &Rows, pill: usize, rect: RectF, name: &str, fixed: bool) {
         let cfg = &self.config;
         let shown = [
             cfg.show_tray,
@@ -1300,8 +1352,14 @@ impl UiState {
             cfg.show_clock,
             cfg.show_kbd_lang,
             cfg.show_recycle_bin,
+            cfg.show_sys_stats,
+            cfg.show_sys_stats,
+            cfg.show_sys_stats,
+            cfg.show_privacy_dots,
+            cfg.show_active_window,
+            !fixed,
         ][pill];
-        let hov = self.order_drag.is_none() && rect.contains(self.mouse_x, self.mouse_y);
+        let hov = !fixed && self.order_drag.is_none() && rect.contains(self.mouse_x, self.mouse_y);
         let fill = match (self.order_drag == Some(pill), hov) {
             // Solid, so the one it passes over doesn't show through; dark enough for any ink.
             (true, _) => Rgba::new(c.accent.r * 0.55, c.accent.g * 0.55, c.accent.b * 0.55, 1.0),
@@ -1325,15 +1383,42 @@ impl UiState {
                 r.fill_rounded_rect(cx - 7.0, cy - 2.5, 9.0, 5.0, 1.2, col);
                 r.fill_rounded_rect(cx + 8.6, cy - 2.0, 1.6, 4.0, 0.8, col);
             }
-            7 => draw_trash_icon(r, cx, cy, ink),
+            7 => draw_trash_icon(r, cx, cy, 1.0, ink),
+            P_DOTS => {
+                r.fill_circle(cx - 5.5, cy, 3.6, Rgba::u8(34, 197, 94, ink.a));
+                r.fill_circle(cx + 5.5, cy, 3.6, Rgba::u8(251, 146, 60, ink.a));
+            }
+            P_TITLE => {
+                // A window
+                let col = r.ink(ink);
+                r.draw_rounded_rect(cx - 9.0, cy - 6.5, 18.0, 13.0, 2.5, 1.3, col);
+                r.draw_line(cx - 9.0, cy - 3.0, cx + 9.0, cy - 3.0, 1.3, col);
+            }
+            P_MUSIC => {
+                // A note
+                let col = r.ink(ink);
+                r.fill_circle(cx - 3.0, cy + 4.0, 3.2, col);
+                r.draw_line(cx - 0.2, cy + 4.0, cx - 0.2, cy - 7.0, 1.5, col);
+                r.draw_line(cx - 0.2, cy - 7.0, cx + 5.0, cy - 4.5, 1.5, col);
+            }
             _ => {
-                let (text, size) = (["31-12", "12:00", "ENG"][pill - 4], 11.5 * c.fscale);
+                let text = match pill {
+                    4 => "31-12",
+                    5 => "12:00",
+                    6 => "ENG",
+                    P_RAM => "RAM",
+                    P_CPU => "CPU",
+                    _ => "GPU",
+                };
+                let size = 11.5 * c.fscale;
                 r.draw_text(text, rect.x, cy - 9.0, rect.w, 18.0, c.family, size, 700, ink, TextAlign::Center, c.crisp);
             }
         }
         let (size, col) = (9.5 * c.fscale, white(ink.a * 0.78));
         r.draw_text(name, rect.x, rect.y + 27.0, rect.w, 15.0, c.family, size, 600, col, TextAlign::Center, c.crisp);
-        self.widgets.push(HitItem { rect, action: WidgetAction::BarOrderDrag(pill) });
+        if !fixed {
+            self.widgets.push(HitItem { rect, action: WidgetAction::BarOrderDrag(pill) });
+        }
     }
 
     fn row_presets(&mut self, r: &mut NativeRenderer, c: &Rows, y: f32, lang: Lang) -> f32 {

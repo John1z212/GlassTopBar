@@ -1,7 +1,7 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use windows::core::{implement, w, PCWSTR};
+use windows::core::{implement, w, Interface, PCWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, BOOL, DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, FILETIME,
     GENERIC_READ, HANDLE, HWND, LPARAM, RECT, S_OK, WPARAM,
@@ -13,8 +13,8 @@ use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::Media::Audio::{
-    eCapture, eMultimedia, AudioSessionStateActive, IAudioSessionManager2, IMMDeviceEnumerator,
-    MMDeviceEnumerator,
+    eCapture, eMultimedia, AudioSessionStateActive, IAudioSessionControl2, IAudioSessionManager2,
+    IMMDeviceEnumerator, MMDeviceEnumerator,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
@@ -52,6 +52,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_THICKFRAME,
 };
 
+/// The camera or the microphone: in use, its name, and the apps using it.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct DeviceUse {
+    pub active: bool,
+    pub device: String,
+    pub apps: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct SystemStats {
     pub has_battery: bool,
@@ -67,6 +75,8 @@ pub struct SystemStats {
     pub ram_total_gb: f32,
     pub camera_active: bool,
     pub mic_active: bool,
+    pub camera_use: DeviceUse,
+    pub mic_use: DeviceUse,
 }
 
 impl Default for SystemStats {
@@ -83,6 +93,8 @@ impl Default for SystemStats {
             ram_total_gb: 0.0,
             camera_active: false,
             mic_active: false,
+            camera_use: DeviceUse::default(),
+            mic_use: DeviceUse::default(),
         }
     }
 }
@@ -372,13 +384,11 @@ fn is_windows_camera_window_visible() -> bool {
     found
 }
 
-fn scan_consent_key_active(
-    parent: HKEY,
-    depth: u8,
-    running_exes: &mut Option<Vec<String>>,
-) -> bool {
-    if depth > 2 {
-        return false;
+/// Adds to `apps` the apps that use the capability now: a packaged app by its name, a desktop
+/// app (under `NonPackaged`, still running) by its file's description.
+fn scan_consent_apps(parent: HKEY, depth: u8, running_exes: &mut Option<Vec<String>>, apps: &mut Vec<String>) {
+    if depth > 1 {
+        return;
     }
     unsafe {
         let mut idx = 0u32;
@@ -405,89 +415,148 @@ fn scan_consent_key_active(
             }
             let n = (name_len as usize).min(name_buf.len() - 1);
             name_buf[n] = 0;
+            let sub_name = String::from_utf16_lossy(&name_buf[..n]);
 
             let mut sub_key = HKEY::default();
-            if RegOpenKeyExW(
-                parent,
-                PCWSTR(name_buf.as_ptr()),
-                0,
-                KEY_READ,
-                &mut sub_key,
-            )
-            .is_ok()
-            {
+            if RegOpenKeyExW(parent, PCWSTR(name_buf.as_ptr()), 0, KEY_READ, &mut sub_key).is_err() {
+                continue;
+            }
+            if depth == 0 && sub_name.eq_ignore_ascii_case("NonPackaged") {
+                scan_consent_apps(sub_key, depth + 1, running_exes, apps);
+            } else {
                 let start = read_reg_u64(sub_key, w!("LastUsedTimeStart")).unwrap_or(0);
                 // Missing LastUsedTimeStop on a newly started session means STILL ACTIVE (0)!
                 let stop = read_reg_u64(sub_key, w!("LastUsedTimeStop")).unwrap_or(0);
-                let mut active = start > 0 && stop == 0;
-
-                // Lazily enumerate running processes ONLY when a NonPackaged key reports active!
-                if active && depth == 1 {
-                    let sub_name = String::from_utf16_lossy(&name_buf[..n]);
-                    let decoded_path = sub_name.replace('#', "\\").to_ascii_lowercase();
+                let name = if start == 0 || stop != 0 {
+                    None
+                } else if depth == 1 {
+                    // A desktop app's key is its path; it may have ended without saying so.
+                    let path = sub_name.replace('#', "\\");
                     let exes = running_exes.get_or_insert_with(collect_running_exe_paths);
-                    active = exes.iter().any(|p| p == &decoded_path);
-                }
-
-                if !active && depth == 0 && n == 11 {
-                    let sub_name = String::from_utf16_lossy(&name_buf[..n]);
-                    if sub_name.eq_ignore_ascii_case("NonPackaged") {
-                        active = scan_consent_key_active(sub_key, depth + 1, running_exes);
-                    }
-                }
-                let _ = RegCloseKey(sub_key);
-                if active {
-                    return true;
+                    let lower = path.to_ascii_lowercase();
+                    exes.contains(&lower).then(|| exe_app_name(&path))
+                } else {
+                    Some(package_app_name(&sub_name))
+                };
+                if let Some(name) = name.filter(|n| !apps.contains(n)) {
+                    apps.push(name);
                 }
             }
+            let _ = RegCloseKey(sub_key);
         }
     }
-    false
 }
 
-/// Checks Windows CapabilityAccessManager registry across BOTH HKCU and HKLM!
-fn is_capability_in_use(path: PCWSTR, running_exes: &mut Option<Vec<String>>) -> bool {
+/// A packaged app's name from its family name: "Microsoft.WindowsCamera_8wekyb3d8bbwe" is
+/// "Windows Camera".
+fn package_app_name(family: &str) -> String {
+    let id = family.split('_').next().unwrap_or(family);
+    let last = id.rsplit('.').next().unwrap_or(id);
+    let mut out = String::with_capacity(last.len() + 4);
+    let mut prev_lower = false;
+    for c in last.chars() {
+        if c.is_uppercase() && prev_lower {
+            out.push(' ');
+        }
+        prev_lower = c.is_lowercase();
+        out.push(c);
+    }
+    out
+}
+
+/// A desktop app's name: its file's description ("Google Chrome"), else the file's name.
+fn exe_app_name(path: &str) -> String {
+    crate::shell_win::file_description(path).unwrap_or_else(|| {
+        let file = path.rsplit('\\').next().unwrap_or(path);
+        file.strip_suffix(".exe").or(file.strip_suffix(".EXE")).unwrap_or(file).to_string()
+    })
+}
+
+/// The apps using the capability now (Windows CapabilityAccessManager, current user and machine).
+fn capability_apps(path: PCWSTR, running_exes: &mut Option<Vec<String>>) -> Vec<String> {
+    let mut apps = Vec::new();
     for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
         unsafe {
             let mut hkey = HKEY::default();
             if RegOpenKeyExW(root, path, 0, KEY_READ, &mut hkey).is_ok() {
-                let active = scan_consent_key_active(hkey, 0, running_exes);
+                scan_consent_apps(hkey, 0, running_exes, &mut apps);
                 let _ = RegCloseKey(hkey);
-                if active {
-                    return true;
-                }
             }
         }
     }
-    false
+    apps
 }
 
-/// Real-time WASAPI CoreAudio capture session probe reusing a persistent `IMMDeviceEnumerator`
-/// (ZERO per-poll `CoCreateInstance` COM churn!).
-fn is_mic_session_active_coreaudio(enumerator: &Option<IMMDeviceEnumerator>) -> bool {
+/// The default microphone: its name, and whether it records now (a live WASAPI capture
+/// session), with the apps recording, by a persistent `IMMDeviceEnumerator`.
+fn mic_capture(enumerator: &Option<IMMDeviceEnumerator>) -> (String, bool, Vec<String>) {
+    let mut apps = Vec::new();
     let Some(enumerator) = enumerator else {
-        return false;
+        return (String::new(), false, apps);
     };
     unsafe {
         let Ok(device) = enumerator.GetDefaultAudioEndpoint(eCapture, eMultimedia) else {
-            return false;
+            return (String::new(), false, apps);
         };
+        let name = crate::audio::device_name(&device);
         let Ok(mgr): Result<IAudioSessionManager2, _> = device.Activate(CLSCTX_ALL, None) else {
-            return false;
+            return (name, false, apps);
         };
         let Ok(sessions) = mgr.GetSessionEnumerator() else {
-            return false;
+            return (name, false, apps);
         };
-        let count = sessions.GetCount().unwrap_or(0);
-        for i in 0..count {
-            if let Ok(ctrl) = sessions.GetSession(i) {
-                if ctrl.GetState().ok() == Some(AudioSessionStateActive) {
-                    return true;
+        let mut active = false;
+        for i in 0..sessions.GetCount().unwrap_or(0) {
+            let Ok(ctrl) = sessions.GetSession(i) else {
+                continue;
+            };
+            if ctrl.GetState().ok() != Some(AudioSessionStateActive) {
+                continue;
+            }
+            active = true;
+            let pid = ctrl.cast::<IAudioSessionControl2>().and_then(|c| c.GetProcessId()).unwrap_or(0);
+            if let Some(app) = process_path(pid).map(|p| exe_app_name(&p)).filter(|a| !apps.contains(a)) {
+                apps.push(app);
+            }
+        }
+        (name, active, apps)
+    }
+}
+
+/// The full path of process `pid`'s file.
+fn process_path(pid: u32) -> Option<String> {
+    if pid == 0 {
+        return None;
+    }
+    let mut buf = [0u16; 520];
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, windows::core::PWSTR(buf.as_mut_ptr()), &mut len)
+            .is_ok();
+        let _ = CloseHandle(handle);
+        (ok && len > 0).then(|| String::from_utf16_lossy(&buf[..len as usize]))
+    }
+}
+
+/// The cameras' names ("Integrated Camera"), all of them: Windows doesn't say which one an app
+/// uses.
+fn camera_names() -> String {
+    use windows::Devices::Enumeration::{DeviceClass, DeviceInformation};
+    let Ok(found) = DeviceInformation::FindAllAsyncDeviceClass(DeviceClass::VideoCapture).and_then(|op| op.get()) else {
+        return String::new();
+    };
+    let mut names: Vec<String> = Vec::new();
+    for d in found {
+        if d.IsEnabled().unwrap_or(false) {
+            if let Ok(n) = d.Name().map(|n| n.to_string()) {
+                if !n.is_empty() && !names.contains(&n) {
+                    names.push(n);
                 }
             }
         }
     }
-    false
+    names.join(", ")
 }
 
 const WEBCAM_KEY: PCWSTR =
@@ -495,12 +564,36 @@ const WEBCAM_KEY: PCWSTR =
 const MIC_KEY: PCWSTR =
     w!("Software\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\microphone");
 
-fn read_privacy_dots(enumerator: &Option<IMMDeviceEnumerator>) -> (bool, bool) {
+/// Camera and microphone in use: the green and orange dots, with what uses them. The cameras'
+/// names are read again only when the camera turns on (`cams`).
+fn read_privacy(enumerator: &Option<IMMDeviceEnumerator>, cams: &mut Option<String>) -> (DeviceUse, DeviceUse) {
     let mut running_exes: Option<Vec<String>> = None;
-    let cam = is_capability_in_use(WEBCAM_KEY, &mut running_exes)
-        || is_windows_camera_window_visible();
-    let mic = is_capability_in_use(MIC_KEY, &mut running_exes)
-        || is_mic_session_active_coreaudio(enumerator);
+    let mut cam_apps = capability_apps(WEBCAM_KEY, &mut running_exes);
+    if cam_apps.is_empty() && is_windows_camera_window_visible() {
+        cam_apps.push(package_app_name("Microsoft.WindowsCamera"));
+    }
+    let mut mic_apps = capability_apps(MIC_KEY, &mut running_exes);
+    let (mic_name, recording, recorders) = mic_capture(enumerator);
+    for app in recorders {
+        if !mic_apps.contains(&app) {
+            mic_apps.push(app);
+        }
+    }
+    let cam_on = !cam_apps.is_empty();
+    if !cam_on {
+        *cams = None;
+    }
+    let cam = DeviceUse {
+        active: cam_on,
+        device: if cam_on { cams.get_or_insert_with(camera_names).clone() } else { String::new() },
+        apps: cam_apps,
+    };
+    let mic_on = recording || !mic_apps.is_empty();
+    let mic = DeviceUse {
+        active: mic_on,
+        device: if mic_on { mic_name } else { String::new() },
+        apps: if mic_on { mic_apps } else { Vec::new() },
+    };
     (cam, mic)
 }
 
@@ -999,7 +1092,8 @@ pub fn start_system_monitor(
             let mut reg_watcher: Option<ConsentRegWatcher> = None;
             let mut last: Option<SystemStats> = None;
             let mut last_priv_at: Option<std::time::Instant> = None;
-            let mut cached_priv = (false, false);
+            let mut cached_priv = (DeviceUse::default(), DeviceUse::default());
+            let mut cams: Option<String> = None;
             let mut prev_want_sys = false;
             let mut force_priv = true;
             // Looks left, a second apart, after a wake: the "charging" flag can follow the plug late.
@@ -1028,7 +1122,7 @@ pub fn start_system_monitor(
                     }
                 } else {
                     reg_watcher = None;
-                    cached_priv = (false, false);
+                    cached_priv = Default::default();
                     last_priv_at = None;
                 }
 
@@ -1048,7 +1142,7 @@ pub fn start_system_monitor(
                     } else {
                         (0, 0, 0.0, 0.0)
                     };
-                    let (camera_active, mic_active) = if want_priv {
+                    let (camera_use, mic_use) = if want_priv {
                         let priv_interval = if reg_watcher.is_some() { 15 } else { 3 };
                         let priv_due = force_priv
                             || last_priv_at
@@ -1058,13 +1152,13 @@ pub fn start_system_monitor(
                                 })
                                 .unwrap_or(true);
                         if priv_due {
-                            cached_priv = read_privacy_dots(&audio_enum);
+                            cached_priv = read_privacy(&audio_enum, &mut cams);
                             last_priv_at = Some(now);
                             force_priv = false;
                         }
-                        cached_priv
+                        cached_priv.clone()
                     } else {
-                        (false, false)
+                        Default::default()
                     };
 
                     let stats = SystemStats {
@@ -1077,8 +1171,10 @@ pub fn start_system_monitor(
                         ram_percent,
                         ram_used_gb,
                         ram_total_gb,
-                        camera_active,
-                        mic_active,
+                        camera_active: camera_use.active,
+                        mic_active: mic_use.active,
+                        camera_use,
+                        mic_use,
                     };
                     if last.as_ref() != Some(&stats) {
                         last = Some(stats.clone());

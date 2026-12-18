@@ -7,6 +7,7 @@
 
 mod audio;
 mod backdrop;
+mod barshape;
 mod clipboard_win;
 mod config;
 mod cover;

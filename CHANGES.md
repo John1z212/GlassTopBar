@@ -1,8 +1,31 @@
 # What is different from the original
 
-GlassTopBar is a modified version of [Rustamic (Dynamic Rust)](https://github.com/AndrewQng/DynamicRust) by AndrewNg (AndrewQng), under GPL-3.0-only. It starts from v1.6.1 (commit `86d4586`, 8 December 2026) and was changed between 8 and 16 December 2026. Later versions of the original are not included.
+GlassTopBar is a modified version of [Rustamic (Dynamic Rust)](https://github.com/AndrewQng/DynamicRust) by AndrewNg (AndrewQng), under GPL-3.0-only. It starts from v1.6.1 (commit `86d4586`, 8 December 2026) and was changed between 8 and 18 December 2026. Later versions of the original are not included.
 
 The original commits are still in the history of this repository, so `git diff 86d4586` shows every line that changed.
+
+## 1.2.0, 18 December 2026
+
+New:
+
+- Four looks for the bar: one long bar, separate blocks, blocks flush with the screen edges, and flush blocks with soft curves.
+- Bar Size scales the whole bar, its pills, icons and text, from 80% to 110%. The bar changes while you drag; the windows below move once, when you let go.
+- Every pill can be dragged to another place or another side in Settings, the music pill included. RAM, CPU and GPU, the camera and microphone dots and the window title are now pills of their own.
+- Pointing at the very top edge of the screen opens a pill's popup, like pointing at the pill.
+- The camera and microphone dots open a popup with the device in use and the apps using it.
+
+Changed:
+
+- The music block is as wide as each song needs and slides to its new width when the song changes.
+- A long lyric line stays inside the bar: it is put on two lines with smaller text, and only a very long one ends in "…".
+
+Fixed:
+
+- On some PCs, and after Explorer restarted, other windows could slide under the bar.
+
+Removed:
+
+- The floating island and its settings (position, lock, hide at the top edge, snapping). The island always sits in the bar.
 
 ## 1.1.1, 16 December 2026
 

@@ -8,12 +8,16 @@ use windows::Graphics::Effects::{
 };
 use windows::System::DispatcherQueueController;
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
+use crate::ui::{BarBlock, SOFT_FLARE};
 use windows::UI::Composition::{
-    CompositionEffectSourceParameter, CompositionRoundedRectangleGeometry, Compositor,
+    CompositionEffectSourceParameter, CompositionGeometricClip, CompositionPath, CompositionRoundedRectangleGeometry, Compositor,
     ContainerVisual, SpriteVisual,
 };
 use windows::Win32::Foundation::HWND;
-use windows::Win32::Graphics::Direct2D::{CLSID_D2D1GaussianBlur, CLSID_D2D1Saturation};
+use windows::Win32::Foundation::E_FAIL;
+use windows::Win32::Graphics::Direct2D::{
+    D2D1CreateFactory, ID2D1Factory, CLSID_D2D1GaussianBlur, CLSID_D2D1Saturation, D2D1_FACTORY_TYPE_MULTI_THREADED,
+};
 use windows::Win32::Graphics::Dxgi::IDXGISwapChain1;
 use windows::Win32::System::WinRT::Composition::{ICompositorDesktopInterop, ICompositorInterop};
 use windows::Win32::System::WinRT::Graphics::Direct2D::{
@@ -209,9 +213,11 @@ pub struct CompositionBackdrop {
     clip_geom: CompositionRoundedRectangleGeometry,
     content_visual: SpriteVisual,
     last_rect: (f32, f32, f32, f32, f32, f32),
-    /// Top Bar mode: second blurred-backdrop sprite (same brush) under the full-width bar bubble.
-    bar_visual: Option<(SpriteVisual, CompositionRoundedRectangleGeometry)>,
-    bar_last: (f32, f32, f32, f32, f32),
+    /// Top Bar mode: a blurred-backdrop sprite (same brush) under each glass block of the bar.
+    bar_visuals: Vec<(SpriteVisual, CompositionGeometricClip)>,
+    bar_last: Vec<BarBlock>,
+    /// Builds the outlines of the "soft" blocks (Windows may read them from its own thread).
+    path_factory: Option<ID2D1Factory>,
     /// Near-invisible backdrop strip under the bar (see `update_bar`).
     bar_reach: Option<SpriteVisual>,
     /// Top Bar popup and notification card: a blurred-backdrop sprite each (same brush), above the
@@ -364,8 +370,9 @@ impl CompositionBackdrop {
                 clip_geom,
                 content_visual,
                 last_rect: (-1.0, -1.0, -1.0, -1.0, -1.0, -1.0),
-                bar_visual: None,
-                bar_last: (-1.0, -1.0, -1.0, -1.0, -1.0),
+                bar_visuals: Vec::new(),
+                bar_last: Vec::new(),
+                path_factory: None,
                 bar_reach: None,
                 panel_visual: [None, None],
                 panel_last: [(-1.0, -1.0, -1.0, -1.0, -1.0, -1.0); 2],
@@ -387,7 +394,7 @@ impl CompositionBackdrop {
             } else {
                 let _ = self.backdrop_visual.SetBrush(&self.clear_brush);
             }
-            if let Some((ref v, _)) = self.bar_visual {
+            for (v, _) in &self.bar_visuals {
                 let _ = v.SetBrush(&self.current_brush());
             }
             if let Some(ref v) = self.bar_reach {
@@ -475,34 +482,33 @@ impl CompositionBackdrop {
         self.clear_brush.clone()
     }
 
-    /// Top Bar mode: shows the same real-time blurred backdrop under the full-width bar bubble
-    /// (`Some((x, y, w, h, r))` in DIPs), or hides it (`None`). Sits below the Island backdrop.
-    pub fn update_bar(&mut self, rect: Option<(f32, f32, f32, f32, f32)>, dpi_scale: f32) {
-        let Some((x, y, w, h, r)) = rect else {
-            if let Some((ref v, _)) = self.bar_visual {
-                let _ = v.SetIsVisible(false);
-            }
-            if let Some(ref v) = self.bar_reach {
-                let _ = v.SetIsVisible(false);
-            }
-            self.bar_last = (-1.0, -1.0, -1.0, -1.0, -1.0);
+    /// Top Bar mode: shows the same real-time blurred backdrop under each glass block of the bar
+    /// (pixels), or hides it (none). Sits below the Island backdrop.
+    pub fn update_bar(&mut self, blocks: &[BarBlock]) {
+        let blocks: Vec<BarBlock> = blocks
+            .iter()
+            .map(|k| BarBlock { x: k.x.round(), y: k.y.round(), w: k.w.round().max(1.0), h: k.h.round().max(1.0), ..*k })
+            .collect();
+        if self.bar_last == blocks {
             return;
-        };
-        if self.bar_visual.is_none() {
-            let brush = self.current_brush();
+        }
+        self.bar_last.clone_from(&blocks);
+        let brush = self.current_brush();
+        while self.bar_visuals.len() < blocks.len() {
             let created = (|| -> windows::core::Result<_> {
                 let v = self.compositor.CreateSpriteVisual()?;
                 v.SetBrush(&brush)?;
-                let geom = self.compositor.CreateRoundedRectangleGeometry()?;
-                let clip = self.compositor.CreateGeometricClipWithGeometry(&geom)?;
+                let clip = self.compositor.CreateGeometricClip()?;
                 v.SetClip(&clip)?;
                 self._root.Children()?.InsertAtBottom(&v)?;
-                Ok((v, geom))
+                Ok((v, clip))
             })();
             match created {
-                Ok(pair) => self.bar_visual = Some(pair),
+                Ok(pair) => self.bar_visuals.push(pair),
                 Err(_) => return,
             }
+        }
+        if self.bar_reach.is_none() && !blocks.is_empty() {
             // DWM blurs the backdrop only inside the bounds of the window's backdrop visuals. A
             // near-invisible strip under the bar keeps those bounds reaching below the bar at all
             // times, so the bar's blur does not shift when the Island popup's backdrop appears.
@@ -515,36 +521,53 @@ impl CompositionBackdrop {
             })()
             .ok();
         }
-        let px = (x * dpi_scale).round();
-        let py = (y * dpi_scale).round();
-        let pw = (w * dpi_scale).round().max(1.0);
-        let ph = (h * dpi_scale).round().max(1.0);
-        let pr = (r * dpi_scale).min(pw * 0.5).min(ph * 0.5).max(0.0);
-        if self.bar_last == (px, py, pw, ph, pr) {
-            return;
+        if self.path_factory.is_none() && blocks.iter().any(|k| k.soft) {
+            self.path_factory = unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_MULTI_THREADED, None) }.ok();
         }
-        self.bar_last = (px, py, pw, ph, pr);
-        if let Some((ref v, ref geom)) = self.bar_visual {
-            let _ = v.SetOffset(Vector3 {
-                X: px,
-                Y: py,
-                Z: 0.0,
-            });
-            let _ = v.SetSize(Vector2 { X: pw, Y: ph });
-            let _ = v.SetIsVisible(true);
-            let _ = geom.SetSize(Vector2 { X: pw, Y: ph });
-            let _ = geom.SetCornerRadius(Vector2 { X: pr, Y: pr });
+        for (i, (v, clip)) in self.bar_visuals.iter().enumerate() {
+            let Some(k) = blocks.get(i) else {
+                let _ = v.SetIsVisible(false);
+                continue;
+            };
+            let _ = self.place_bar_visual(v, clip, k);
         }
         if let Some(ref v) = self.bar_reach {
-            let reach = (64.0 * dpi_scale).round();
-            let _ = v.SetOffset(Vector3 {
-                X: px,
-                Y: py + ph,
-                Z: 0.0,
-            });
-            let _ = v.SetSize(Vector2 { X: pw, Y: reach });
+            let Some(left) = blocks.iter().map(|k| k.x).reduce(f32::min) else {
+                let _ = v.SetIsVisible(false);
+                return;
+            };
+            let right = blocks.iter().map(|k| k.x + k.w).fold(left, f32::max);
+            let bottom = blocks.iter().map(|k| k.y + k.h).fold(0.0, f32::max);
+            let reach = (64.0 * blocks[0].unit).round();
+            let _ = v.SetOffset(Vector3 { X: left, Y: bottom, Z: 0.0 });
+            let _ = v.SetSize(Vector2 { X: right - left, Y: reach });
             let _ = v.SetIsVisible(true);
         }
+    }
+
+    /// One bar block's blur sprite: a rounded rect cut by the screen edges, or the soft outline.
+    fn place_bar_visual(&self, v: &SpriteVisual, clip: &CompositionGeometricClip, k: &BarBlock) -> windows::core::Result<()> {
+        let (x, y, w, h) = if k.soft {
+            let f = (SOFT_FLARE * k.unit).ceil();
+            (k.x - f, k.y, k.w + f * 2.0, k.h)
+        } else {
+            k.rounded()
+        };
+        v.SetOffset(Vector3 { X: x, Y: y, Z: 0.0 })?;
+        v.SetSize(Vector2 { X: w, Y: h })?;
+        if k.soft {
+            let factory = self.path_factory.as_ref().ok_or_else(|| windows::core::Error::from(E_FAIL))?;
+            let local = BarBlock { x: k.x - x, y: 0.0, ..*k };
+            let path = CompositionPath::Create(&crate::barshape::SoftSource::create(factory, local)?)?;
+            clip.SetGeometry(&self.compositor.CreatePathGeometryWithPath(&path)?)?;
+        } else {
+            let geom = self.compositor.CreateRoundedRectangleGeometry()?;
+            geom.SetSize(Vector2 { X: w, Y: h })?;
+            let r = k.r.min(w * 0.5).min(h * 0.5).max(0.0);
+            geom.SetCornerRadius(Vector2 { X: r, Y: r })?;
+            clip.SetGeometry(&geom)?;
+        }
+        v.SetIsVisible(true)
     }
 
     pub fn resize_surface(&self, phys_w: u32, phys_h: u32) {

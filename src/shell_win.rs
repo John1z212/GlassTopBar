@@ -849,6 +849,24 @@ unsafe fn create_tray_window() -> Option<HWND> {
     .ok()
 }
 
+/// Runs `f` with Explorer's taskbar as the first `Shell_TrayWnd`: AppBar messages sent through
+/// the tray host from this process are not applied, so they must reach Explorer directly.
+pub fn with_explorer_first<R>(f: impl FnOnce() -> R) -> R {
+    let ours = shared().map_or(HWND::default(), |s| HWND(s.tray_hwnd.load(Ordering::Acquire) as *mut _));
+    let real = real_taskbar().unwrap_or_default();
+    let flags = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE;
+    let lowered = !ours.is_invalid()
+        && !real.is_invalid()
+        && unsafe { SetWindowPos(ours, real, 0, 0, 0, 0, flags).is_ok() };
+    let r = f();
+    if lowered {
+        unsafe {
+            let _ = SetWindowPos(ours, HWND_TOPMOST, 0, 0, 0, 0, flags);
+        }
+    }
+    r
+}
+
 /// Keeps the tray host the first `Shell_TrayWnd` in the Z-order (what `Shell_NotifyIcon` finds),
 /// with the taskbar's rectangle for apps that read it.
 fn raise_tray() {
@@ -1188,7 +1206,7 @@ fn reg_string(key: HKEY, name: PCWSTR) -> String {
 }
 
 /// The file's own description ("Riot Vanguard"), for an icon that saved no tooltip.
-fn file_description(path: &str) -> Option<String> {
+pub(crate) fn file_description(path: &str) -> Option<String> {
     use windows::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW};
     unsafe {
         let p = HSTRING::from(path);

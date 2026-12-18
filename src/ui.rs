@@ -5,6 +5,7 @@ use crate::lyrics::{LyricStatus, TrackLyrics};
 use crate::media::{MediaCommand, MediaInfo};
 use crate::notifications::NotifBanner;
 use crate::perf::HardwareProfile;
+use crate::config::{BAR_PILLS, BAR_STYLES};
 use crate::renderer::{DecodedArt, NativeRenderer, Rgba, TextAlign, TextEdge};
 use crate::system::SystemStats;
 use crate::textedit::{EditKey, TextEdit};
@@ -16,13 +17,92 @@ use studio::FontList;
 
 pub const CANVAS_W: f32 = 640.0;
 pub const CANVAS_H: f32 = 460.0;
+/// Top of the Island in its canvas.
+pub const CAPSULE_Y: f32 = 12.0;
+/// Size of the whole Top Bar (`AppConfig::bar_size`).
+pub const BAR_SIZE_MIN: f32 = 0.8;
+pub const BAR_SIZE_MAX: f32 = 1.1;
 /// Top Bar: free space kept between the collapsed Island and the pills beside it.
 const BAR_ISLAND_GAP: f32 = 12.0;
-pub const BOTTOM_PAD: f32 = 5.0;
+/// Top Bar split looks: room between a block's side and the pill next to it.
+const BAR_BLOCK_INSET: f32 = 10.0;
+/// Top Bar split looks: the Island's fixed width ("soft" look: its own).
+const BAR_MUSIC_W: f32 = 320.0;
+const BAR_MUSIC_W_SOFT: f32 = 310.0;
+/// Top Bar "soft" look: radius of the blocks' bottom corners.
+const BAR_SOFT_RADIUS: f32 = 16.0;
+/// Top Bar split looks: how fast a block slides to its new length (per second).
+const BAR_BLOCK_SPRING: f32 = 16.0;
+/// Indexes into `config::BAR_PILLS`.
+const P_TRAY: usize = 0;
+const P_BT: usize = 1;
+const P_WIFI: usize = 2;
+const P_BAT: usize = 3;
+const P_DATE: usize = 4;
+const P_CLOCK: usize = 5;
+const P_KBD: usize = 6;
+const P_BIN: usize = 7;
+const P_RAM: usize = 8;
+const P_CPU: usize = 9;
+const P_GPU: usize = 10;
+const P_DOTS: usize = 11;
+const P_TITLE: usize = 12;
+const P_MUSIC: usize = crate::config::PILL_MUSIC;
 /// Height of the microphone row under the volume row in the media popup.
 const MIC_ROW_DIP: f32 = 34.0;
 /// The audio device list starts this much closer to the volume / mic sliders above it.
 const PICKER_PULL_UP: f32 = 10.0;
+
+/// Concave curve (DIPs) where a "soft" Top Bar block leaves the screen's top edge.
+pub const SOFT_FLARE: f32 = 12.0;
+
+/// One glass block of a split Top Bar.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BarBlock {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    /// Corner radius; the sides against a screen edge are square.
+    pub r: f32,
+    pub edge_l: bool,
+    pub edge_r: bool,
+    pub edge_top: bool,
+    /// Curves out into the screen's top edge (the "soft" look).
+    pub soft: bool,
+    /// One DIP in the block's units (1 in DIPs, the DPI scale in pixels).
+    pub unit: f32,
+}
+
+impl Default for BarBlock {
+    fn default() -> Self {
+        Self { x: 0.0, y: 0.0, w: 0.0, h: 0.0, r: 0.0, edge_l: false, edge_r: false, edge_top: false, soft: false, unit: 1.0 }
+    }
+}
+
+impl BarBlock {
+    /// The same block moved right by `dx` DIPs, in units `k` times a DIP.
+    pub fn placed(&self, dx: f32, k: f32) -> Self {
+        Self {
+            x: (self.x + dx) * k,
+            y: self.y * k,
+            w: self.w * k,
+            h: self.h * k,
+            r: self.r * k,
+            unit: self.unit * k,
+            ..*self
+        }
+    }
+
+    /// The rounded rect (x, y, w, h) that the screen edges cut down to this block: it reaches its
+    /// radius past each side against an edge, so those corners are square.
+    pub fn rounded(&self) -> (f32, f32, f32, f32) {
+        let l = if self.edge_l { self.r } else { 0.0 };
+        let rr = if self.edge_r { self.r } else { 0.0 };
+        let t = if self.edge_top { self.r } else { 0.0 };
+        (self.x - l, self.y - t, self.w + l + rr, self.h + t)
+    }
+}
 
 /// A popup blur panel: rect with corner radius (x, y, w, h, r), and opacity.
 type PanelReq = ((f32, f32, f32, f32, f32), f32);
@@ -84,6 +164,7 @@ pub enum FieldId {
     AutoCollapse,
     NotifDuration,
     IslandScale,
+    BarSize,
     TextColor,
     AccentColor,
     ToneColor,
@@ -115,6 +196,7 @@ pub enum SliderId {
     AutoCollapse,
     NotifDuration,
     IslandScale,
+    BarSize,
     MicVolume,
     TextHue,
     AccentHue,
@@ -139,16 +221,19 @@ pub enum BarPop {
     Wifi,
     SysMon,
     Tray,
+    /// Who uses the camera / microphone (the privacy dots).
+    Privacy,
 }
 
 impl BarPop {
-    const ALL: [BarPop; 6] = [
+    const ALL: [BarPop; 7] = [
         BarPop::Trash,
         BarPop::Kbd,
         BarPop::Bluetooth,
         BarPop::Wifi,
         BarPop::SysMon,
         BarPop::Tray,
+        BarPop::Privacy,
     ];
 
     fn idx(self) -> usize {
@@ -231,6 +316,8 @@ pub enum WidgetAction {
     ToggleShades(FieldId),
     SetGlassPreset(&'static str),
     Look(LookAct),
+    /// Top Bar look (one of `config::BAR_STYLES`).
+    SetBarStyle(&'static str),
     /// Press on a pill of the order row (index into `config::BAR_PILLS`)
     BarOrderDrag(usize),
     SetAccent(&'static str),
@@ -239,7 +326,6 @@ pub enum WidgetAction {
     SetDateFormat(&'static str),
     /// Flip one on / off setting that needs nothing but being saved.
     Toggle(fn(&mut AppConfig) -> &mut bool),
-    SetDockPosition(&'static str),
     ToggleLyrics,
     ToggleLyricsIcon,
     SetLyricsIdleLines(u8),
@@ -252,8 +338,8 @@ pub enum WidgetAction {
     SetVisualizerStyle(&'static str),
     SetProgressStyle(&'static str),
     ToggleCtrlClickThrough,
-    ToggleAutoHideEdge,
-    ToggleLockPosition,
+    /// Locks the PC.
+    LockPc,
     /// Shut the PC down (`false`) or restart it (`true`): the first click arms it, a second one
     /// within 3 s does it.
     Power(bool),
@@ -293,7 +379,6 @@ pub enum UiEffect {
     /// Text of the box being typed in to / from the clipboard
     CopyText(String),
     PasteText,
-    RepositionWindow,
     SetFocusable(bool),
     MediaCmd(MediaCommand),
     SetVolume(u32),
@@ -468,8 +553,6 @@ pub struct UiState {
     pub cur_h: f32,
     pub cur_r: f32,
     pub cur_x: f32,
-    pub expand_up: bool,
-    pub anchor_align: u8, // 0 = left, 1 = center, 2 = right
     pub eq_phase: f32,
     pub wavy_phase: f32,
     pub spectrum_bands: [f32; 5],
@@ -481,6 +564,8 @@ pub struct UiState {
     pub bar_mode: bool,
     /// Top Bar bubble in Island canvas DIPs (set by the Windows shell while the bar is on).
     pub bar_rect: Option<RectF>,
+    /// The strip of the screen the bar is in (its top and side edges), Island canvas DIPs.
+    pub bar_edges: Option<RectF>,
     /// Notification shown as a chip at the right end of the Top Bar (kept while it slides out).
     notif_chip: Option<NotifBanner>,
     /// Decoded app logo of the chip's notification (banner id, logo).
@@ -494,14 +579,21 @@ pub struct UiState {
     notif_paused: Option<std::time::Duration>,
     /// Top Bar: the RAM + CPU pills (Island canvas DIPs).
     bar_sys_rect: Option<RectF>,
+    /// Top Bar: each RAM / CPU / GPU pill shown.
+    bar_sys_rects: [Option<RectF>; 3],
     /// Area the notification card covered, cleared for a few frames after it moves / closes.
     notif_last_area: Option<RectF>,
     notif_tail: u8,
     notif_chip_w: (u64, f32),
     /// Top Bar: left edge of the right-side clock/date/battery pills (canvas DIPs).
-    bar_blocks_left: Option<f32>,
     /// Top Bar: widest the collapsed Island may be between the pills on both sides.
     bar_island_room: f32,
+    /// Top Bar: where the Island's middle is (canvas DIPs).
+    bar_island_cx: f32,
+    /// Top Bar split looks: the glass blocks as drawn (left group, middle, right group), and when
+    /// the last sliding step was.
+    bar_block_cur: [Option<BarBlock>; 3],
+    bar_block_at: Option<Instant>,
     /// The frame just drawn found something out that shows in the next one only.
     draw_again: bool,
     /// Top Bar pills: fixed widths (per font/language) and repaint bookkeeping.
@@ -605,7 +697,7 @@ pub struct UiState {
     wheel_vol_acc: i32,
     // Top Bar widgets: Recycle Bin / Bluetooth / Wi-Fi / System Monitor pills and popup
     pub bar_data: crate::widgets::WidgetData,
-    bar_pills: [Option<RectF>; 6],
+    bar_pills: [Option<RectF>; 7],
     /// Top Bar: the tray (hidden icons) button
     bar_tray_rect: Option<RectF>,
     /// Top Bar: the window in front (title + app icon), and its decoded icon (by app)
@@ -686,7 +778,11 @@ pub struct UiState {
     /// Order row in the settings: the pill held, whether the order changed, where the row is
     order_drag: Option<usize>,
     order_moved: bool,
-    order_strip: RectF,
+    /// Order row: where each side's pills are (left, middle, right), where each pill is drawn
+    /// (relative to the row) while it slides to its place, and the last sliding step.
+    order_zones: [RectF; 3],
+    order_anim: [Option<(f32, f32)>; BAR_PILLS.len()],
+    order_anim_at: Option<Instant>,
     look_undo: Option<LookUndo>,
     /// Shown until the next click
     look_note: Option<LookNote>,
@@ -711,7 +807,6 @@ pub struct UiState {
     fonts: Option<FontList>,
     pub scroll_y: f32,
     pub max_scroll: f32,
-    edge_reveal_until: Option<Instant>,
 
 
     // Decoded GPU album artwork cache
@@ -771,8 +866,6 @@ impl UiState {
             cur_h: 38.0,
             cur_r: 19.0,
             cur_x: (CANVAS_W - 170.0) * 0.5,
-            expand_up: false,
-            anchor_align: 1,
             eq_phase: 0.0,
             wavy_phase: 0.0,
             spectrum_bands: [0.0; 5],
@@ -782,6 +875,7 @@ impl UiState {
             ctrl_passthrough: false,
             bar_mode: false,
             bar_rect: None,
+            bar_edges: None,
             notif_chip: None,
             notif_icon: None,
             notif_chip_t: 0.0,
@@ -790,11 +884,14 @@ impl UiState {
             notif_home: None,
             notif_paused: None,
             bar_sys_rect: None,
+            bar_sys_rects: [None; 3],
             notif_last_area: None,
             notif_tail: 0,
             notif_chip_w: (u64::MAX, 0.0),
-            bar_blocks_left: None,
             bar_island_room: CANVAS_W - 24.0,
+            bar_island_cx: CANVAS_W * 0.5,
+            bar_block_cur: [None; 3],
+            bar_block_at: None,
             draw_again: false,
             bar_fixed: (0, BarFixedW::default()),
             bar_blocks_sig: [0; 3],
@@ -877,7 +974,7 @@ impl UiState {
             wheel_flipped: false,
             wheel_vol_acc: 0,
             bar_data: crate::widgets::WidgetData::default(),
-            bar_pills: [None; 6],
+            bar_pills: [None; 7],
             bar_tray_rect: None,
             active_win: None,
             active_icon: None,
@@ -934,7 +1031,9 @@ impl UiState {
             active_slider: None,
             order_drag: None,
             order_moved: false,
-            order_strip: RectF { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
+            order_zones: [RectF::default(); 3],
+            order_anim: [None; BAR_PILLS.len()],
+            order_anim_at: None,
             look_undo: None,
             look_note: None,
             focused_field: None,
@@ -950,7 +1049,6 @@ impl UiState {
             fonts: None,
             scroll_y: 0.0,
             max_scroll: 0.0,
-            edge_reveal_until: None,
             art_id: 0,
             art: None,
             widgets: Vec::with_capacity(64),
@@ -969,79 +1067,15 @@ impl UiState {
         };
         s.cur_x = s.target_x(s.cur_w);
         s.capsule_rect.x = s.cur_x;
-        s.capsule_rect.y = s.capsule_y(s.cur_h);
+        s.capsule_rect.y = CAPSULE_Y;
         s
     }
 
-    /// "Auto-Hide at Top Edge" applies: a floating island only, never the docked Top Bar.
-    fn auto_hides(&self) -> bool {
-        self.config.auto_hide_edge && !self.expand_up && !self.bar_mode
-    }
-
-    /// True when "Auto-Hide at Top Edge" is active and the Island should tuck into a slim edge lip
-    /// until hovered, expanded, or woken by a HUD/notification.
-    pub fn is_edge_tucked(&self) -> bool {
-        self.auto_hides()
-            && !self.hovered
-            && !self.expanded
-            && !self.settings_open
-            && !self.show_vol_hud()
-            && !self.show_system_hud()
-            && !self.show_notif_banner()
-            && self
-                .edge_reveal_until
-                .is_none_or(|until| Instant::now() >= until)
-    }
-
-    /// Interactive hover hit-box: widens along the top monitor edge while tucked AND bridges the
-    /// `0..cap.y` top bezel gap while revealed so holding the cursor at the top edge never falls
-    /// into a dead zone and oscillates open/closed!
+    /// Where the pointer counts as being over the Island: up to the screen edge, where a cursor
+    /// pushed to the top ends up.
     pub fn hover_hit_rect(&self) -> RectF {
-        if self.auto_hides() {
-            let s = self.config.scale.clamp(0.85, 1.25);
-            let edge_min_w = (160.0 * s).min(CANVAS_W);
-            let cap = self.capsule_rect;
-            let cx = cap.x + cap.w * 0.5;
-            if cap.h < 18.0 {
-                let w = edge_min_w.max(cap.w + 48.0).min(CANVAS_W);
-                let x = (cx - w * 0.5).clamp(0.0, (CANVAS_W - w).max(0.0));
-                RectF {
-                    x,
-                    y: 0.0,
-                    w,
-                    h: 16.0,
-                }
-            } else {
-                let w = cap.w.max(edge_min_w).min(CANVAS_W);
-                let x = (cx - w * 0.5).clamp(0.0, (CANVAS_W - w).max(0.0));
-                RectF {
-                    x,
-                    y: 0.0,
-                    w,
-                    h: (cap.y + cap.h).max(16.0),
-                }
-            }
-        } else if self.bar_mode {
-            // Up to the screen edge, where a cursor pushed to the top ends up.
-            let cap = self.capsule_rect;
-            RectF { y: 0.0, h: cap.y + cap.h, ..cap }
-        } else {
-            self.capsule_rect
-        }
-    }
-
-    pub fn capsule_y(&self, h: f32) -> f32 {
-        if self.expand_up {
-            (CANVAS_H - BOTTOM_PAD - h).max(12.0)
-        } else {
-            let base_y = 12.0;
-            if self.auto_hides() && h < 22.0 {
-                let tuck_t = ((22.0 - h) / 17.5).clamp(0.0, 1.0);
-                base_y + (2.0 - base_y) * tuck_t
-            } else {
-                base_y
-            }
-        }
+        let cap = self.capsule_rect;
+        RectF { y: 0.0, h: cap.y + cap.h, ..cap }
     }
 
     pub fn is_bluetooth_output_active(&self) -> bool {
@@ -1219,7 +1253,6 @@ impl UiState {
     pub fn wants_live_spectrum(&self) -> bool {
         self.media.has_session
             && self.media.is_playing
-            && !self.is_edge_tucked()
             && self.config.visualizer_style != "classic"
             && ((self.show_now_playing() && self.expanded_panel == ExpandedPanel::Media)
                 || (!self.expanded
@@ -1252,10 +1285,6 @@ impl UiState {
         ((eff_pos - cur_line.time_secs) / span).clamp(0.0, 1.0) as f32
     }
 
-    fn is_taskbar_docked(&self) -> bool {
-        self.config.dock_position == "taskbar-left"
-    }
-
     /// Lyric font multiplier: slightly smaller in Top Bar mode so wrapped lyrics fit the bar.
     fn lyric_font_mul(&self) -> f32 {
         if self.bar_mode {
@@ -1265,11 +1294,22 @@ impl UiState {
         }
     }
 
-    /// Size of the collapsed pill. Inside the Top Bar it stays that of the pills beside it: "Island
-    /// Scale" is for what opens, and the bar's height is fixed.
+    /// Size of the whole Top Bar.
+    pub fn bar_size(&self) -> f32 {
+        self.config.bar_size.clamp(BAR_SIZE_MIN, BAR_SIZE_MAX)
+    }
+
+    /// The bar's size slider is held (the bar is redrawn at each step, its strip reserved again
+    /// once it is let go).
+    pub fn bar_size_dragging(&self) -> bool {
+        self.active_slider.is_some_and(|s| s.0 == SliderId::BarSize)
+    }
+
+    /// Size of the collapsed pill. Inside the Top Bar it is that of the pills beside it (the
+    /// bar's size): "Island Scale" is for what opens.
     fn pill_scale(&self) -> f32 {
         if self.bar_mode {
-            1.0
+            self.bar_size()
         } else {
             self.config.scale.clamp(0.85, 1.25)
         }
@@ -1281,24 +1321,7 @@ impl UiState {
     }
 
     fn compact_pill_h(&self, scale: f32) -> f32 {
-        if self.is_taskbar_docked() {
-            36.0 * scale
-        } else {
-            38.0 * scale
-        }
-    }
-
-    pub fn set_anchor(&mut self, expand_up: bool, anchor_align: u8) {
-        self.expand_up = expand_up;
-        self.anchor_align = anchor_align;
-        self.cur_x = self.target_x(self.cur_w);
-        self.capsule_rect = RectF {
-            x: self.cur_x,
-            y: self.capsule_y(self.cur_h),
-            w: self.cur_w,
-            h: self.cur_h,
-        };
-        self.dirty = true;
+        38.0 * scale
     }
 
     pub fn on_pill_click(&mut self) {
@@ -1379,9 +1402,47 @@ impl UiState {
         self.dirty = true;
     }
 
-    /// Top Bar: cursor is over the RAM / CPU pills (Island canvas DIPs).
+    /// Top Bar: how wide the collapsed Island is, at most `max` (what plays needs).
+    fn bar_music_w(&self, max: f32) -> f32 {
+        if self.is_lyric_pill_active() {
+            self.lyric_pill_measured_w.clamp(150.0 * self.pill_scale(), max)
+        } else {
+            self.idle_measured_w.clamp(92.0, max)
+        }
+    }
+
+    /// Top Bar: the pills of the left group, the middle and the right group, each left to right.
+    /// The one long bubble keeps the Island in the middle.
+    fn bar_groups_shown(&self) -> [Vec<usize>; 3] {
+        let mut g = self.config.bar_groups();
+        if self.config.bar_style == "one" {
+            for side in [0, 2] {
+                g[side].retain(|&i| i != P_MUSIC);
+            }
+            g[1] = vec![P_MUSIC];
+        }
+        g
+    }
+
+    /// Top Bar: a pill's rect reaching up to the screen's top edge, so the cursor pushed against
+    /// the edge is over it.
+    fn bar_reach(&self, r: RectF) -> RectF {
+        match self.bar_edges {
+            Some(e) if e.y < r.y => RectF { y: e.y, h: r.y + r.h - e.y, ..r },
+            _ => r,
+        }
+    }
+
+    /// Top Bar: cursor is over the RAM / CPU / GPU pills (Island canvas DIPs).
     pub fn bar_sys_hit(&self, x: f32, y: f32) -> bool {
-        self.bar_mode && self.bar_sys_rect.is_some_and(|r| r.contains(x, y))
+        self.bar_mode && self.bar_pills_hit(BarPop::SysMon, x, y)
+    }
+
+    /// Top Bar: cursor is over the pill of popup `k` (each RAM / CPU / GPU pill for the System
+    /// Monitor), up to the screen's top edge.
+    fn bar_pills_hit(&self, k: BarPop, x: f32, y: f32) -> bool {
+        let rects = if k == BarPop::SysMon { &self.bar_sys_rects[..] } else { &self.bar_pills[k.idx()..=k.idx()] };
+        rects.iter().flatten().any(|&r| self.bar_reach(r).contains(x, y))
     }
 
     /// Top Bar: cursor is over the date pill or the open calendar popup (Island canvas DIPs), or
@@ -1397,7 +1458,7 @@ impl UiState {
         let Some(cal) = self.cal_rect.filter(|_| self.cal_t > 0.05) else {
             // Over the pill before the popup is out: the cursor may not move again until it
             // heads for the popup.
-            let on = pill.contains(x, y);
+            let on = self.bar_reach(pill).contains(x, y);
             self.cal_aim = on.then(|| HoverAim::on_pill(x, y));
             return on;
         };
@@ -1408,7 +1469,7 @@ impl UiState {
             w: pill.w,
             h: (cal.y - pill.y + 1.0).max(0.0),
         };
-        let inside = pill.contains(x, y) || cal.contains(x, y) || bridge.contains(x, y);
+        let inside = self.bar_reach(pill).contains(x, y) || cal.contains(x, y) || bridge.contains(x, y);
         let grace = self.aim_grace_ms(x, y);
         let until = aim_step(&mut self.cal_aim, inside, grace, pill.y, cal, x, y);
         if inside {
@@ -1432,7 +1493,7 @@ impl UiState {
 
     /// How long a cursor at (x, y) may pause on its way to the open popup.
     fn aim_grace_ms(&self, x: f32, y: f32) -> u64 {
-        let on_pill = self.bar_pills.iter().chain([&self.bar_date_rect]).flatten().any(|r| r.contains(x, y));
+        let on_pill = self.bar_pills.iter().chain([&self.bar_date_rect]).flatten().any(|&r| self.bar_reach(r).contains(x, y));
         if on_pill { AIM_GRACE_PILL_MS } else { AIM_GRACE_MS }
     }
 
@@ -1726,8 +1787,6 @@ impl UiState {
                 (72.0 * scale).min(CANVAS_H - 16.0),
                 24.0 * scale,
             )
-        } else if self.is_edge_tucked() {
-            ((68.0 * scale).round(), 4.5, 2.25)
         } else if self.is_lyric_pill_active() {
             // Uniform Spotify-style compact column width: normal/long lyric sentences wrap into
             // 1, 2, or 3 balanced sub-lines with generous breathing room between sentences 1 / 2 / 3!
@@ -1743,7 +1802,9 @@ impl UiState {
                 1
             };
             let (h, r) = if self.has_expanded_lyrics() && self.lyric_is_real {
-                if !self.config.lyrics_dynamic_width && self.lyric_fixed_h > 20.0 {
+                // Top Bar, one line: it stays inside the bar (2 lines at most, see `wrap_lyric_two_lines`).
+                let in_bar = self.bar_mode && lines == 1;
+                if !self.config.lyrics_dynamic_width && self.lyric_fixed_h > 20.0 && !in_bar {
                     let rad = if lines >= 2 { 16.0 * scale } else { 18.0 * scale };
                     (self.lyric_fixed_h.round(), rad)
                 } else {
@@ -1770,11 +1831,7 @@ impl UiState {
                         ),
                         _ => {
                             let min_h = self.compact_pill_h(scale);
-                            let pad_v = if self.is_taskbar_docked() {
-                                16.0 * scale
-                            } else {
-                                18.0 * scale
-                            };
+                            let pad_v = 18.0 * scale;
                             let h = if self.bar_mode && a_n <= 2.0 {
                                 // Top Bar: 1-2 lines sit inside the bar, no separate frame.
                                 min_h.round()
@@ -1800,8 +1857,7 @@ impl UiState {
                 .min(CANVAS_W - 24.0)
             };
             (
-                self.lyric_pill_measured_w
-                    .clamp(150.0 * scale, cap_w),
+                self.lyric_pill_measured_w.clamp(150.0 * scale, cap_w),
                 h.min(CANVAS_H - 20.0),
                 r,
             )
@@ -1814,10 +1870,10 @@ impl UiState {
     }
 
     pub fn target_x(&self, w: f32) -> f32 {
-        match self.anchor_align {
-            0 => 12.0,
-            2 => (CANVAS_W - w - 12.0).max(10.0),
-            _ => (CANVAS_W - w) * 0.5,
+        match self.bar_edges.filter(|_| self.bar_mode) {
+            // Out of its place in the bar, kept on the screen.
+            Some(e) => (self.bar_island_cx - w * 0.5).clamp(e.x + 8.0, (e.x + e.w - w - 8.0).max(e.x + 8.0)),
+            None => (CANVAS_W - w) * 0.5,
         }
     }
 
@@ -1844,11 +1900,9 @@ impl UiState {
     /// Returns true ONLY when pixels actually change every frame (springs, live EQ, lyric transitions, blinking caret).
     /// Static deadline timers (Volume HUD, notification banner, hover/collapse delay, steady lyric lines, idle trim) do NOT spin the GPU!
     pub fn is_animating(&self) -> bool {
-        let edge_tucked = self.is_edge_tucked();
-        let lyric_mode = !self.expanded && !edge_tucked && self.is_lyric_pill_active();
+        let lyric_mode = !self.expanded && self.is_lyric_pill_active();
         let eq_active = self.media.has_session
             && self.media.is_playing
-            && !edge_tucked
             && ((self.show_now_playing() && self.expanded_panel == ExpandedPanel::Media)
                 || (!self.expanded
                     && !self.show_vol_hud()
@@ -1953,7 +2007,6 @@ impl UiState {
         };
         consider(self.hover_open_at);
         consider(self.collapse_at);
-        consider(self.edge_reveal_until);
         consider(self.volume_hud_until);
         consider(self.system_hud.as_ref().map(|(_, t)| *t));
         if self.focus_running {
@@ -2161,14 +2214,6 @@ impl UiState {
         if let Some(until) = self.volume_hud_until {
             if now >= until {
                 self.volume_hud_until = None;
-                self.dirty = true;
-            }
-        }
-
-        // Edge auto-hide grace timer expiry -> smoothly tuck back to top edge
-        if let Some(until) = self.edge_reveal_until {
-            if now >= until {
-                self.edge_reveal_until = None;
                 self.dirty = true;
             }
         }
@@ -2486,7 +2531,7 @@ impl UiState {
 
         self.capsule_rect = RectF {
             x: self.cur_x,
-            y: self.capsule_y(self.cur_h),
+            y: CAPSULE_Y,
             w: self.cur_w,
             h: self.cur_h,
         };
@@ -2496,7 +2541,6 @@ impl UiState {
     pub fn on_hover_enter(&mut self) {
         self.hovered = true;
         self.collapse_at = None;
-        self.edge_reveal_until = None;
         self.idle_trim_at = None;
         // When a notification banner is showing, hovering keeps it open for reading/clicking
         // instead of immediately replacing it with the media player!
@@ -2544,11 +2588,6 @@ impl UiState {
                         + std::time::Duration::from_millis(self.config.auto_collapse_ms as u64),
                 );
             }
-            self.dirty = true;
-        }
-        if self.auto_hides() {
-            // Brief grace before tucking back into the top edge lip
-            self.edge_reveal_until = Some(Instant::now() + std::time::Duration::from_millis(650));
             self.dirty = true;
         }
     }
@@ -3077,6 +3116,10 @@ impl UiState {
                     effects.push(UiEffect::SaveConfig);
                 }
                 WidgetAction::Look(act) => effects.extend(self.look_action(act)),
+                WidgetAction::SetBarStyle(id) => {
+                    self.config.bar_style = id.to_string();
+                    effects.push(UiEffect::SaveConfig);
+                }
                 WidgetAction::BarOrderDrag(pill) => {
                     self.order_drag = Some(pill);
                     self.order_moved = false;
@@ -3101,11 +3144,6 @@ impl UiState {
                     let v = flag(&mut self.config);
                     *v = !*v;
                     effects.push(UiEffect::SaveConfig);
-                }
-                WidgetAction::SetDockPosition(pos) => {
-                    self.config.dock_position = pos.to_string();
-                    effects.push(UiEffect::SaveConfig);
-                    effects.push(UiEffect::RepositionWindow);
                 }
                 WidgetAction::ToggleLyrics => {
                     self.config.show_lyrics = !self.config.show_lyrics;
@@ -3196,20 +3234,7 @@ impl UiState {
                     }
                     effects.push(UiEffect::SaveConfig);
                 }
-                WidgetAction::ToggleAutoHideEdge => {
-                    self.config.auto_hide_edge = !self.config.auto_hide_edge;
-                    self.edge_reveal_until = None;
-                    effects.push(UiEffect::SaveConfig);
-                }
-                WidgetAction::ToggleLockPosition => {
-                    if self.bar_mode {
-                        // Top Bar: the Island can't be dragged anyway, so the lock locks the PC.
-                        effects.push(UiEffect::LockWorkstation);
-                    } else {
-                        self.config.lock_position = !self.config.lock_position;
-                        effects.push(UiEffect::SaveConfig);
-                    }
-                }
+                WidgetAction::LockPc => effects.push(UiEffect::LockWorkstation),
                 WidgetAction::Power(restart) => {
                     let armed = self
                         .power_confirm
@@ -3354,6 +3379,7 @@ impl UiState {
                     | SliderId::AutoCollapse
                     | SliderId::NotifDuration
                     | SliderId::IslandScale
+                    | SliderId::BarSize
                     | SliderId::TextHue
                     | SliderId::AccentHue
                     | SliderId::ToneHue
@@ -3844,6 +3870,9 @@ impl UiState {
             SliderId::IslandScale => {
                 self.config.scale = (val.round() / 100.0).clamp(0.85, 1.25);
             }
+            SliderId::BarSize => {
+                self.config.bar_size = (val.round() / 100.0).clamp(BAR_SIZE_MIN, BAR_SIZE_MAX);
+            }
             SliderId::TextHue | SliderId::AccentHue | SliderId::ToneHue => self.apply_hue(id, val),
             SliderId::Shade => self.apply_shade(),
             SliderId::FontScroll => {
@@ -3894,6 +3923,7 @@ impl UiState {
                 .clamp(2, 15)
                 .to_string(),
             FieldId::IslandScale => format!("{}", (self.config.scale * 100.0).round() as u32),
+            FieldId::BarSize => format!("{}", (self.bar_size() * 100.0).round() as u32),
             FieldId::TextColor => self.config.text_color.to_ascii_uppercase(),
             FieldId::AccentColor => self.config.accent_color.to_ascii_uppercase(),
             FieldId::ToneColor => self.config.tone_color.to_ascii_uppercase(),
@@ -4017,6 +4047,13 @@ impl UiState {
             FieldId::IslandScale => {
                 if let Ok(v) = raw.parse::<f32>() {
                     self.config.scale = (v / 100.0).clamp(0.85, 1.25);
+                } else {
+                    changed = false;
+                }
+            }
+            FieldId::BarSize => {
+                if let Ok(v) = raw.parse::<f32>() {
+                    self.config.bar_size = (v / 100.0).clamp(BAR_SIZE_MIN, BAR_SIZE_MAX);
                 } else {
                     changed = false;
                 }
@@ -4171,7 +4208,6 @@ impl UiState {
                     .to_bits()
                     .hash(&mut h);
                 self.config.font_family.hash(&mut h);
-                self.config.dock_position.hash(&mut h);
                 self.bar_mode.hash(&mut h);
                 let lyr_sig = h.finish();
                 if lyr_sig != self.lyric_pill_w_sig {
@@ -4235,17 +4271,14 @@ impl UiState {
                 (None, 0.0)
             };
 
-        let tucked_lip = self.auto_hides() && ch < 16.0;
         let pass_mul = if self.ctrl_passthrough {
             0.42
-        } else if tucked_lip {
-            0.55
         } else {
             1.0
         };
         // Top Bar mode: the collapsed pill IS the bar (no second glass shell); the Island's own
         // glass fades in only as it grows out of the bar (expand / banners / Studio).
-        let emerge = if self.bar_mode && !self.expand_up {
+        let emerge = if self.bar_mode {
             // Fully gone before the spring's slow tail (last 8 DIP), so the old pill frame never
             // lingers inside the bar while the popup settles back.
             let pill_h = self.compact_pill_h(self.pill_scale());
@@ -4263,29 +4296,10 @@ impl UiState {
             ch,
             cr,
             &self.config.glass_preset,
-            if tucked_lip { 0.0 } else { pass_mul * emerge },
+            pass_mul * emerge,
         );
 
-        if tucked_lip {
-            // Ultra-minimal translucent top-edge lip (unobtrusive over browser tabs, reveals on hover)
-            r.fill_rounded_rect(
-                cx,
-                cy,
-                cw,
-                ch,
-                cr,
-                Rgba::new(0.88, 0.92, 0.98, 0.34),
-            );
-            r.draw_rounded_rect(
-                cx,
-                cy,
-                cw,
-                ch,
-                cr,
-                0.75,
-                Rgba::new(1.0, 1.0, 1.0, 0.42),
-            );
-        } else if emerge > 0.005 {
+        if emerge > 0.005 {
             // Fade the whole (unchanged) glass shell as one layer while it grows out of the bar.
             let fading = emerge < 0.995;
             if fading {
@@ -4318,9 +4332,7 @@ impl UiState {
         if see_through {
             r.push_opacity_layer_in(0.42, (cx, cy, cw, ch));
         }
-        if tucked_lip || ch < 20.0 {
-            // Slim edge lip: skip interior text/icons cleanly
-        } else if self.show_studio() && ch > 230.0 {
+        if self.show_studio() && ch > 230.0 {
             self.render_studio(r, cx, cy, cw, ch, accent, &family, fscale, base_w, crisp);
         } else if self.show_now_playing() && ch > (90.0 * scale_now) {
             self.render_now_playing(r, cx, cy, cw, ch, accent, &family, fscale, base_w, crisp);
@@ -4490,13 +4502,12 @@ impl UiState {
         // AND fixed box height ONCE per song so the card stays rock-solid!
         let col_w = if !self.config.lyrics_dynamic_width && has_ready {
             let song_sig = format!(
-                "{}|{}|{}|{:.2}|{:.2}|{}",
+                "{}|{}|{}|{:.2}|{:.2}",
                 self.lyrics.track_key,
                 family,
                 cfg_lines,
                 eff_fscale,
-                base_col_w,
-                self.is_taskbar_docked() as u8
+                base_col_w
             );
             if self.lyric_fixed_song_key != song_sig || self.lyric_fixed_col_w < 10.0 {
                 let non_empty: Vec<&str> = self
@@ -4600,12 +4611,7 @@ impl UiState {
                         }
                         _ => {
                             let min_h = self.compact_pill_h(s);
-                            let pad_v = if self.is_taskbar_docked() {
-                                16.0 * s
-                            } else {
-                                18.0 * s
-                            };
-                            (ah + pad_v).max(min_h)
+                            (ah + 18.0 * s).max(min_h)
                         }
                     };
                     win_heights.push(wh);
@@ -4665,10 +4671,8 @@ impl UiState {
 
             let mut blk_cur =
                 score_wrap_lyric_dp(r, &cur_s, col_w, fit_lim, &family, active_sz, active_wt);
-            if self.bar_mode && blk_cur.lines.len() > 2 {
-                // Top Bar: a 3+ line wrap is re-balanced into 2 wider lines that fit inside the bar.
-                blk_cur =
-                    score_wrap_lyric_dp(r, &cur_s, fit_lim, fit_lim, &family, active_sz, active_wt);
+            if self.bar_mode && vis_lines == 1 && blk_cur.lines.len() > 2 {
+                blk_cur = wrap_lyric_two_lines(r, &cur_s, fit_lim, &family, active_sz, active_wt);
             }
             let cur_w = blk_cur.widths.iter().copied().fold(0.0f32, f32::max);
             active_sub = blk_cur.lines.len().clamp(1, 4) as u8;
@@ -4708,7 +4712,7 @@ impl UiState {
                 let b =
                     score_wrap_lyric_dp(r, &prev_anim_s, col_w, fit_lim, &family, active_sz, 600);
                 if self.bar_mode && b.lines.len() > 2 {
-                    score_wrap_lyric_dp(r, &prev_anim_s, fit_lim, fit_lim, &family, active_sz, 600)
+                    wrap_lyric_two_lines(r, &prev_anim_s, fit_lim, &family, active_sz, 600)
                 } else {
                     b
                 }
@@ -6201,12 +6205,18 @@ impl UiState {
     ) -> Option<RectF> {
         use std::hash::{Hash, Hasher};
         let Some(bar) = self.bar_rect.filter(|_| self.bar_mode) else {
-            self.bar_blocks_left = None;
+            if self.bar_block_cur.iter().any(Option::is_some) {
+                self.bar_block_cur = [None; 3];
+                r.set_bar_blocks(&[]);
+            }
             self.bar_date_rect = None;
-            self.bar_pills = [None; 6];
+            self.bar_pills = [None; 7];
             self.bar_tray_rect = None;
             return None;
         };
+        // Everything on the bar follows its size.
+        let u = self.bar_size();
+        let fscale = fscale * u;
         let show_clock = self.config.show_clock;
         let show_date = self.config.show_date;
         let show_secs = self.config.clock_seconds;
@@ -6274,28 +6284,50 @@ impl UiState {
         let f = self.bar_fixed.1;
 
         // Layout (canvas DIPs): pills are as tall as the notification chip, centered in the bar.
-        let h = (bar.h - 8.0).max(20.0);
+        let h = bar.h - 8.0 * u;
         let y = bar.y + (bar.h - h) * 0.5;
-        let edge = (bar.h - h) * 0.5;
-        let pad = 12.0;
-        let gap = 6.0;
-        let ring_d = 20.0;
-        let bat_icon_adv = 25.0;
+        let pad = 12.0 * u;
+        let gap = 6.0 * u;
+        let ring_d = 20.0 * u;
+        let bat_icon_adv = 25.0 * u;
+
+        // The look: one long bubble, or a glass block per group ("split" with the gap above it,
+        // "flush" and "soft" against the screen's edges).
+        let look = self.config.bar_style.as_str();
+        let split = look != "one";
+        let against = matches!(look, "flush" | "soft");
+        let screen = self.bar_edges.unwrap_or(bar);
+        let (outer_l, outer_r) = if against { (screen.x, screen.x + screen.w) } else { (bar.x, bar.x + bar.w) };
+        // Room between a block's side and the pill next to it.
+        let inset = if split { BAR_BLOCK_INSET * u } else { (bar.h - h) * 0.5 };
+        let (left0, right0) = (outer_l + inset, outer_r - inset);
+
+        // The Island stays in the middle of the one long bubble; in a block it may be a group's.
+        let groups = self.bar_groups_shown();
+        let side_of = |i: usize| (0..3).find(|&s| groups[s].contains(&i)).unwrap_or(2);
+        let music_side = side_of(P_MUSIC);
+        // The Island's widest in a block: it is as wide as what plays needs, up to that.
+        let music_max = if look == "soft" { BAR_MUSIC_W_SOFT } else { BAR_MUSIC_W } * u;
+        let music_w = self.bar_music_w(music_max);
 
         // A narrow screen (or a lot of pills): leave out the least important ones, in this order,
         // until the Island in the middle has its room.
-        const ISLAND_MIN_W: f32 = 240.0;
-        const ISLAND_LEAST_W: f32 = 180.0;
+        let island_min_w = 240.0 * u;
+        let island_least_w = 180.0 * u;
+        let island_gap = BAR_ISLAND_GAP * u;
         let island_cx = CANVAS_W * 0.5;
-        let spare = |right_left: f32| right_left - BAR_ISLAND_GAP - (island_cx + ISLAND_MIN_W * 0.5);
+        let (half_min, half_least) = if split {
+            (music_w * 0.5, music_w * 0.5)
+        } else {
+            (island_min_w * 0.5, island_least_w * 0.5)
+        };
 
-        let mut right = bar.x + bar.w - edge;
-        // Recycle Bin pill at the right edge, right of the clock (hover = popup, click = open)
+        // Recycle Bin pill (hover = popup, click = open)
         let bin_n = self.bar_data.bin_items;
         let bin_txt = if bin_n > 999 { "999+".to_string() } else { bin_n.to_string() };
         let bin_tw = r.measure_text_width(&bin_txt, family, b_sz, fw);
-        let bin_pw = (pad * 2.0 - 2.0 + 14.0 + 6.0 + bin_tw).ceil();
-        // Keyboard input language, between the Recycle Bin and the clock (Windows' "ENG")
+        let bin_pw = (pad * 2.0 + 18.0 * u + bin_tw).ceil();
+        // Keyboard input language (Windows' "ENG")
         let kbd_txt = self
             .kbd_layouts
             .iter()
@@ -6309,14 +6341,14 @@ impl UiState {
         let kbd_pw = (pad * 2.0 + kbd_tw).ceil();
         let time_pw = (f.time_w + pad * 2.0).ceil();
         let date_pw = (f.date_w + pad * 2.0).ceil();
-        let bat_pw = (bat_icon_adv + f.pct_w + pad * 2.0 - 2.0).ceil();
-        // Wi-Fi and Bluetooth pills, left of the battery (a click opens their popup)
+        let bat_pw = (bat_icon_adv + f.pct_w + pad * 2.0 - 2.0 * u).ceil();
+        // Wi-Fi and Bluetooth pills (a click opens their popup)
         let wifi_on = self.bar_data.has_wifi && self.config.show_wifi;
         let ssid_txt = self.bar_data.wifi_ssid.as_deref().map(|s| ellipsize_chars(s, 14));
         let mut wifi_tw = ssid_txt
             .as_deref()
             .map_or(0.0, |s| r.measure_text_width(s, family, b_sz, fw));
-        let wifi_w = |tw: f32| (pad * 2.0 - 2.0 + 18.0 + if tw > 0.0 { 6.0 + tw } else { 0.0 }).ceil();
+        let wifi_w = |tw: f32| (pad * 2.0 + 16.0 * u + if tw > 0.0 { 6.0 * u + tw } else { 0.0 }).ceil();
         let wifi_bars_n = if ssid_txt.is_some() { wifi_bars(self.bar_data.wifi_signal) } else { 0 };
         let bt_on = self.bar_data.bt_radio_on.filter(|_| self.config.show_bluetooth);
         let bt_n = self.bar_data.bt_devices.len();
@@ -6324,109 +6356,84 @@ impl UiState {
         let bt_tw = bt_txt
             .as_deref()
             .map_or(0.0, |s| r.measure_text_width(s, family, b_sz, fw));
-        let bt_pw = (pad * 2.0 - 2.0 + 10.0 + if bt_tw > 0.0 { 6.0 + bt_tw } else { 0.0 }).ceil();
+        let bt_pw = (pad * 2.0 + 8.0 * u + if bt_tw > 0.0 { 6.0 * u + bt_tw } else { 0.0 }).ceil();
         // Windows hidden-icons (tray) button
         let tray_pw = h;
-
-        let mut show_bin = self.config.show_recycle_bin;
-        let mut show_kbd = kbd_txt.is_some();
-        let mut show_date = show_date;
-        let widths = [
-            (show_bin, bin_pw),
-            (show_kbd, kbd_pw),
-            (show_clock, time_pw),
-            (show_date, date_pw),
-            (show_bat, bat_pw),
-            (wifi_on, wifi_w(wifi_tw)),
-            (bt_on.is_some(), bt_pw),
-            (self.config.show_tray, tray_pw),
-        ];
-        let all: f32 = widths.iter().filter(|w| w.0).map(|w| w.1 + gap).sum();
-        let mut short = -spare(right - all + gap);
-        if short > 0.0 && wifi_on && wifi_tw > 0.0 {
-            short -= wifi_w(wifi_tw) - wifi_w(0.0);
-            wifi_tw = 0.0;
-        }
-        for (show, w) in [(&mut show_kbd, kbd_pw), (&mut show_bin, bin_pw), (&mut show_date, date_pw)] {
-            if short > 0.0 && *show {
-                *show = false;
-                short -= w + gap;
-            }
-        }
-        // Bluetooth only when even the narrowest Island would not fit.
-        let bt_on = bt_on.filter(|_| short <= (ISLAND_MIN_W - ISLAND_LEAST_W) * 0.5);
-        let wifi_pw = wifi_w(wifi_tw);
-        let ssid_txt = ssid_txt.filter(|_| wifi_tw > 0.0);
-
-        // Placed from the right edge, in the user's order (`config::BAR_PILLS`)
-        let pills = [
-            (self.config.show_tray, tray_pw),
-            (bt_on.is_some(), bt_pw),
-            (wifi_on, wifi_pw),
-            (show_bat, bat_pw),
-            (show_date, date_pw),
-            (show_clock, time_pw),
-            (show_kbd, kbd_pw),
-            (show_bin, bin_pw),
-        ];
-        let order = self.config.bar_pill_order();
-        let mut pill_x = [None; 8];
-        for i in order.into_iter().rev() {
-            let (show, w) = pills[i];
-            if show {
-                right -= w;
-                pill_x[i] = Some(right);
-                right -= gap;
-            }
-        }
-        let [tray_x, bt_x, wifi_x, bat_x, date_x, time_x, kbd_x, bin_x] = pill_x;
-        let any_right = right < bar.x + bar.w - edge;
-        let right_left = right + gap;
-
-        let sys_pw = (pad + ring_d + 7.0 + f.lbl_w + 5.0 + f.val_w + pad - 2.0).ceil();
-        let sys_x = [
-            bar.x + edge,
-            bar.x + edge + sys_pw + gap,
-            bar.x + edge + (sys_pw + gap) * 2.0,
-        ];
-
+        let sys_pw = (pad * 2.0 + ring_d + 10.0 * u + f.lbl_w + f.val_w).ceil();
         // Camera / microphone dots
         let dots = self.config.show_privacy_dots;
         let (cam_on, mic_on) = (dots && self.stats.camera_active, dots && self.stats.mic_active);
-        let dots_pw = if cam_on && mic_on { h + 13.0 } else { h };
-        // On this side GPU goes first when the Island needs the room, then CPU.
-        let sys_room = island_cx - ISLAND_MIN_W * 0.5 - BAR_ISLAND_GAP
-            - if cam_on || mic_on { dots_pw + gap } else { 0.0 };
-        let sys_n = sys_x.iter().filter(|x| **x + sys_pw <= sys_room).count().max(1);
-        let sys_x = &sys_x[..if show_sys { sys_n } else { 0 }];
-        let left0 = bar.x + edge;
-        let mut left = sys_x.last().map_or(left0, |x| x + sys_pw + gap);
-        let mut dots_x = None;
-        if cam_on || mic_on {
-            dots_x = Some(left);
-            left += dots_pw + gap;
-        }
-        let any_left = left > left0;
+        let dots_pw = if cam_on && mic_on { h + 13.0 * u } else { h };
 
-        let half = (right_left - island_cx).min(island_cx - (left - gap)) - BAR_ISLAND_GAP;
-        let room = (half * 2.0).floor().clamp(ISLAND_LEAST_W, CANVAS_W - 24.0);
-        if room != self.bar_island_room {
-            // The Island takes its new width in the next frame.
-            self.bar_island_room = room;
-            self.draw_again = true;
+        const N: usize = BAR_PILLS.len();
+        let mut show = [false; N];
+        let mut pw = [0.0f32; N];
+        for (i, on, w) in [
+            (P_TRAY, self.config.show_tray, tray_pw),
+            (P_BT, bt_on.is_some(), bt_pw),
+            (P_WIFI, wifi_on, wifi_w(wifi_tw)),
+            (P_BAT, show_bat, bat_pw),
+            (P_DATE, show_date, date_pw),
+            (P_CLOCK, show_clock, time_pw),
+            (P_KBD, kbd_txt.is_some(), kbd_pw),
+            (P_BIN, self.config.show_recycle_bin, bin_pw),
+            (P_RAM, show_sys, sys_pw),
+            (P_CPU, show_sys, sys_pw),
+            (P_GPU, show_sys, sys_pw),
+            (P_DOTS, cam_on || mic_on, dots_pw),
+            (P_MUSIC, music_side != 1, music_w),
+        ] {
+            show[i] = on;
+            pw[i] = w;
         }
+        // A group's pills (the title aside: it makes room), each with the gap after it.
+        let used = |side: usize, show: &[bool; N], pw: &[f32; N]| -> f32 {
+            groups[side].iter().filter(|&&i| show[i] && i != P_TITLE).map(|&i| pw[i] + gap).sum()
+        };
+        // What each side is short of, the Island in the middle keeping `half` of its width (or,
+        // with the Island in a group, the two groups side by side).
+        let short = |half: f32, show: &[bool; N], pw: &[f32; N]| -> [f32; 3] {
+            let (l, rr) = (used(0, show, pw), used(2, show, pw));
+            if music_side == 1 {
+                let left = left0 + l - gap - (island_cx - half - island_gap);
+                let right = island_cx + half + island_gap - (right0 - rr + gap);
+                [left, 0.0, right]
+            } else {
+                let both = left0 + l + rr - gap * 2.0 + island_gap - right0;
+                [both, 0.0, both]
+            }
+        };
+        if show[P_WIFI] && wifi_tw > 0.0 && short(half_min, &show, &pw)[side_of(P_WIFI)] > 0.0 {
+            wifi_tw = 0.0;
+            pw[P_WIFI] = wifi_w(0.0);
+        }
+        for i in [P_KBD, P_BIN, P_DATE, P_GPU, P_CPU] {
+            if show[i] && short(half_min, &show, &pw)[side_of(i)] > 0.0 {
+                show[i] = false;
+            }
+        }
+        // Bluetooth only when even the narrowest Island would not fit.
+        if show[P_BT] && short(half_least, &show, &pw)[side_of(P_BT)] > 0.0 {
+            show[P_BT] = false;
+        }
+        let bt_on = bt_on.filter(|_| show[P_BT]);
+        let wifi_pw = pw[P_WIFI];
+        let ssid_txt = ssid_txt.filter(|_| wifi_tw > 0.0);
 
-        // The window in front: app icon + title, right of those pills, ending well before the
-        // Island (long titles end in "…").
-        let title_x = left + 8.0;
-        let title_limit = self
-            .bar_island_left
-            .map_or(bar.x + bar.w * 0.36, |l| l - 24.0);
-        let title_max = (title_limit - title_x).min(156.0 * fscale).floor();
+        // The window in front: app icon + title, in what room the pills leave it, ending well
+        // before the Island (long titles end in "…").
+        let title_side = side_of(P_TITLE);
+        let island_l = self.bar_island_left.unwrap_or(island_cx - half_min);
+        let free = match (music_side, title_side) {
+            (1, 0) => island_l - 24.0 * u - (left0 + used(0, &show, &pw)),
+            (1, _) => right0 - used(2, &show, &pw) - (island_cx * 2.0 - island_l + 24.0 * u),
+            _ => right0 - left0 - used(0, &show, &pw) - used(2, &show, &pw) - 24.0 * u,
+        };
+        let title_max = (free - 8.0 * u).min(156.0 * fscale).floor();
         let act = self
             .active_win
             .as_ref()
-            .filter(|_| title_max > 90.0 && self.config.show_active_window)
+            .filter(|_| title_max > 90.0 * u && self.config.show_active_window)
             .map(|a| (a.title.clone(), a.app.clone()));
         if let Some((_, app)) = &act {
             if self.active_icon.as_ref().map(|(k, _)| k) != Some(app) {
@@ -6439,10 +6446,114 @@ impl UiState {
             }
         }
         let act_icon = act.is_some() && matches!(self.active_icon, Some((_, Some(_))));
-        let act_text_x = title_x + if act_icon { 23.0 } else { 0.0 };
+        let icon_adv = if act_icon { 23.0 * u } else { 0.0 };
         let act_tw = act.as_ref().map_or(0.0, |(t, _)| {
-            (r.measure_text_width(t, family, b_sz, fw) + 4.0).min(title_max - (act_text_x - title_x))
+            (r.measure_text_width(t, family, b_sz, fw) + 4.0).min(title_max - icon_adv)
         });
+        show[P_TITLE] = act.is_some();
+        pw[P_TITLE] = 8.0 * u + icon_adv + act_tw;
+
+        // Placed in the user's order: the left group from the left, the right one from the right.
+        let mut at: [Option<f32>; N] = [None; N];
+        let mut left_end = left0;
+        for &i in groups[0].iter().filter(|&&i| show[i]) {
+            at[i] = Some(left_end);
+            left_end += pw[i] + gap;
+        }
+        let left_end = left_end - gap;
+        let mut right_start = right0;
+        for &i in groups[2].iter().rev().filter(|&&i| show[i]) {
+            right_start -= pw[i];
+            at[i] = Some(right_start);
+            right_start -= gap;
+        }
+        let right_start = right_start + gap;
+        let any_left = left_end > left0;
+        let any_right = right_start < right0;
+        let [tray_x, bt_x, wifi_x, bat_x, date_x, time_x, kbd_x, bin_x, ram_x, cpu_x, gpu_x, dots_x, title_at, music_x] = at;
+
+        // The Island: its room in the middle (the title gives way to it), or its place in a group.
+        let (cx, room) = match music_x {
+            Some(x) => (x + music_w * 0.5, music_w),
+            None => {
+                let gives = |s: usize| if show[P_TITLE] && title_side == s { pw[P_TITLE] + gap } else { 0.0 };
+                let half = (right_start + gives(2) - island_cx).min(island_cx - (left_end - gives(0))) - island_gap;
+                let room = (half * 2.0).floor().clamp(island_least_w, CANVAS_W - 24.0);
+                (island_cx, if split { room.min(music_max) } else { room })
+            }
+        };
+        // Settings open (the Island it is drawn in) stays where it is while the music pill is
+        // dragged elsewhere; it goes there once Settings closes.
+        let island_at = if self.settings_open { self.bar_island_cx } else { cx };
+        if room != self.bar_island_room || island_at != self.bar_island_cx {
+            // The Island takes its new place and width in the next frame.
+            self.bar_island_room = room;
+            self.bar_island_cx = island_at;
+            self.draw_again = true;
+        }
+
+        // The glass blocks, each sliding to its new length.
+        let want: [Option<BarBlock>; 3] = if split {
+            let top = if against { screen.y } else { bar.y };
+            let radius = if look == "soft" { BAR_SOFT_RADIUS * u } else { bar.h * 0.5 };
+            let block = |x0: f32, x1: f32, edge_l: bool, edge_r: bool| BarBlock {
+                x: x0,
+                y: top,
+                w: x1 - x0,
+                h: bar.y + bar.h - top,
+                r: radius,
+                edge_l,
+                edge_r,
+                edge_top: against,
+                soft: look == "soft",
+                unit: u,
+            };
+            [
+                any_left.then(|| block(outer_l, left_end + inset, against, false)),
+                (music_side == 1).then(|| {
+                    let w = self.bar_music_w(room);
+                    block(cx - w * 0.5, cx + w * 0.5, false, false)
+                }),
+                any_right.then(|| block(right_start - inset, outer_r, false, against)),
+            ]
+        } else {
+            [None; 3]
+        };
+        let now_t = Instant::now();
+        let dt = self.bar_block_at.map_or(0.0, |t| now_t.duration_since(t).as_secs_f32()).min(0.05);
+        self.bar_block_at = Some(now_t);
+        let k = 1.0 - (-dt * BAR_BLOCK_SPRING).exp();
+        let mut cur = self.bar_block_cur;
+        let mut sliding = false;
+        for (c, w) in cur.iter_mut().zip(want) {
+            *c = match (*c, w) {
+                (Some(old), Some(w)) if old.y == w.y && old.r == w.r => {
+                    let step = |a: f32, b: f32| if (b - a).abs() < 0.3 { b } else { a + (b - a) * k };
+                    let (x0, x1) = (step(old.x, w.x), step(old.x + old.w, w.x + w.w));
+                    sliding |= x0 != w.x || x1 != w.x + w.w;
+                    Some(BarBlock { x: x0, w: x1 - x0, ..w })
+                }
+                _ => w,
+            };
+        }
+        if cur != self.bar_block_cur {
+            self.bar_block_cur = cur;
+            let blocks: Vec<BarBlock> = cur.into_iter().flatten().collect();
+            r.set_bar_blocks(&blocks);
+            // Drawn in the next frame, over the whole strip of the bar.
+            let strip = RectF { x: screen.x, y: screen.y, w: screen.w, h: bar.y + bar.h - screen.y };
+            self.bar_blocks_area = Some(self.bar_blocks_area.map_or(strip, |a| union_rectf(a, strip)));
+            self.bar_blocks_frames = 3;
+            self.draw_again = true;
+        }
+        if sliding {
+            self.draw_again = true;
+        } else {
+            self.bar_block_at = None;
+        }
+
+        let title_x = title_at.map_or(0.0, |x| x + 8.0 * u);
+        let act_text_x = title_x + icon_adv;
 
         let now = local_time_parts();
         let time_str = format_bar_time(now, is24, show_secs);
@@ -6451,17 +6562,17 @@ impl UiState {
         let ram = self.stats.ram_percent.min(100);
         let gpu = self.bar_data.gpu.map_or(0, |g| g.round() as u8).min(100);
 
-        // Area covered by each pill group (plus their soft shadow).
+        // Area covered by each group (plus their soft shadow).
         let span = |x0: f32, x1: f32| RectF {
-            x: x0 - 4.0,
+            x: x0 - 4.0 * u,
             y: bar.y,
-            w: x1 - x0 + 8.0,
+            w: x1 - x0 + 8.0 * u,
             h: bar.h,
         };
         let group_area = [
-            any_right.then(|| span(right_left, bar.x + bar.w - edge)),
-            any_left.then(|| span(left0, left - gap)),
-            act.is_some().then(|| span(title_x, title_x + title_max.max(act_text_x - title_x + act_tw))),
+            any_left.then(|| span(left0, left_end)),
+            any_right.then(|| span(right_start, right0)),
+            title_at.map(|x| span(x, x + 8.0 * u + title_max.max(icon_adv + act_tw))),
         ];
 
         // The notification chip slides in over the right-side pills: fade the covered ones out.
@@ -6472,66 +6583,72 @@ impl UiState {
         } else {
             None
         };
-        // So does the Island where it is wider than the middle of the bar (opened, narrow screen).
-        let island_r = self.capsule_rect.x + self.capsule_rect.w;
+        // So does the Island where it is wider than its room (opened, narrow screen).
+        let cap = self.capsule_rect;
         let fade = |px: f32, pw: f32| -> f32 {
             let chip = match cover {
                 Some((l, rr, t)) if px + pw > l && px < rr => 1.0 - t,
                 _ => 1.0,
             };
-            chip * (1.0 - (island_r - px) / 16.0).clamp(0.0, 1.0)
+            let over = (px + pw).min(cap.x + cap.w) - px.max(cap.x);
+            chip * (1.0 - over / 16.0).clamp(0.0, 1.0)
         };
-        // The window title likewise, on the Island's other side.
-        let act_a = ((self.capsule_rect.x - (act_text_x + act_tw)) / 16.0 + 1.0).clamp(0.0, 1.0);
-        let bat_a = bat_x.map_or(1.0, |x| fade(x, bat_pw));
-        let date_a = date_x.map_or(1.0, |x| fade(x, date_pw));
-        let time_a = time_x.map_or(1.0, |x| fade(x, time_pw));
-        let bin_a = bin_x.map_or(1.0, |x| fade(x, bin_pw));
-        let kbd_a = kbd_x.map_or(1.0, |x| fade(x, kbd_pw));
-        let wifi_a = wifi_x.map_or(1.0, |x| fade(x, wifi_pw));
-        let bt_a = bt_x.map_or(1.0, |x| fade(x, bt_pw));
-        let tray_a = tray_x.map_or(1.0, |x| fade(x, tray_pw));
+        let act_a = fade(title_x, icon_adv + act_tw);
+        let alpha = |x: Option<f32>, w: f32| x.map_or(1.0, |x| fade(x, w));
+        let bat_a = alpha(bat_x, bat_pw);
+        let date_a = alpha(date_x, date_pw);
+        let time_a = alpha(time_x, time_pw);
+        let bin_a = alpha(bin_x, bin_pw);
+        let kbd_a = alpha(kbd_x, kbd_pw);
+        let wifi_a = alpha(wifi_x, wifi_pw);
+        let bt_a = alpha(bt_x, bt_pw);
+        let tray_a = alpha(tray_x, tray_pw);
+        let sys_a = [alpha(ram_x, sys_pw), alpha(cpu_x, sys_pw), alpha(gpu_x, sys_pw)];
+        let dots_a = alpha(dots_x, dots_pw);
 
         // What each group shows (with the layout they all share), so a change repaints only
         // the group it is in: a new CPU % or window title is not a full-width repaint.
         let sig = {
-            let base = |hs: &mut std::collections::hash_map::DefaultHasher| {
-                fix_sig.hash(hs);
-                (show_clock, show_bat, show_sys).hash(hs);
-                (r.ink(Rgba::new(1.0, 1.0, 1.0, 1.0)).rgb_key(), self.ctrl_passthrough, r.text_edge).hash(hs);
+            let mut hs = [(); 3].map(|_| std::collections::hash_map::DefaultHasher::new());
+            for h in &mut hs {
+                fix_sig.hash(h);
+                (r.ink(Rgba::new(1.0, 1.0, 1.0, 1.0)).rgb_key(), self.ctrl_passthrough, r.text_edge).hash(h);
                 for v in [bar.x, bar.y, bar.w, bar.h] {
-                    v.to_bits().hash(hs);
+                    v.to_bits().hash(h);
                 }
-            };
-            let mut right = std::collections::hash_map::DefaultHasher::new();
-            base(&mut right);
-            for a in [bat_a, date_a, time_a, wifi_a, bt_a, bin_a, tray_a, kbd_a] {
-                ((a * 100.0).round() as i32).hash(&mut right);
+                for x in at {
+                    x.map(f32::to_bits).hash(h);
+                }
             }
-            (&bin_txt, &kbd_txt, &ssid_txt, wifi_bars_n, wifi_on, bt_on, bt_n).hash(&mut right);
-            (kbd_x.is_some(), wifi_tw.to_bits(), order).hash(&mut right);
-            (bin_x.is_some(), tray_x.is_some(), show_date).hash(&mut right);
-            if show_clock {
-                time_str.hash(&mut right);
+            let pct = |a: f32| (a * 100.0).round() as i32;
+            for (i, side) in [0, 2].into_iter().enumerate() {
+                let h = &mut hs[i];
+                for &p in groups[side].iter().filter(|&&p| show[p]) {
+                    p.hash(h);
+                    match p {
+                        P_TRAY => pct(tray_a).hash(h),
+                        P_BT => (pct(bt_a), bt_on, bt_n).hash(h),
+                        P_WIFI => (pct(wifi_a), &ssid_txt, wifi_bars_n, wifi_tw.to_bits()).hash(h),
+                        P_BAT => {
+                            pct(bat_a).hash(h);
+                            let s = &self.stats;
+                            (s.battery_percent, s.is_charging, s.battery_held, s.energy_saver).hash(h);
+                        }
+                        P_DATE => (pct(date_a), &date_str).hash(h),
+                        P_CLOCK => (pct(time_a), &time_str).hash(h),
+                        P_KBD => (pct(kbd_a), &kbd_txt).hash(h),
+                        P_BIN => (pct(bin_a), &bin_txt).hash(h),
+                        P_RAM | P_CPU | P_GPU => {
+                            (sys_a.map(pct), cpu, ram, gpu).hash(h);
+                            self.config.accent_color.hash(h);
+                        }
+                        P_DOTS => (pct(dots_a), cam_on, mic_on).hash(h),
+                        _ => {}
+                    }
+                }
             }
-            if show_date {
-                date_str.hash(&mut right);
-            }
-            if show_bat {
-                (self.stats.battery_percent, self.stats.is_charging, self.stats.battery_held, self.stats.energy_saver)
-                    .hash(&mut right);
-            }
-            let mut sys = std::collections::hash_map::DefaultHasher::new();
-            base(&mut sys);
-            if show_sys {
-                (cpu, ram, gpu).hash(&mut sys);
-                self.config.accent_color.hash(&mut sys);
-            }
-            (cam_on, mic_on).hash(&mut sys);
-            let mut app = std::collections::hash_map::DefaultHasher::new();
-            base(&mut app);
-            (&act, act_icon, title_max as i32, (act_a * 100.0).round() as i32).hash(&mut app);
-            [right.finish(), sys.finish(), app.finish()]
+            (&act, act_icon, title_max as i32, pct(act_a)).hash(&mut hs[2]);
+            hs.map(|h| h.finish())
         };
         for i in 0..3 {
             if sig[i] != self.bar_blocks_sig[i] || group_area[i] != self.bar_group_area[i] {
@@ -6550,17 +6667,18 @@ impl UiState {
                 };
             }
         }
-        self.bar_blocks_left = any_right.then_some(right_left);
-        self.bar_date_rect = date_x
-            .filter(|_| date_a > 0.5)
-            .map(|x| RectF { x, y, w: date_pw, h });
-        // RAM / CPU pills open Task Manager
-        self.bar_sys_rect = sys_x.last().map(|last| RectF {
-            x: left0,
-            y,
-            w: last + sys_pw - left0,
-            h,
-        });
+        let rect_at = |x: Option<f32>, w: f32, a: f32| x.filter(|_| a > 0.5).map(|x| RectF { x, y, w, h });
+        self.bar_date_rect = rect_at(date_x, date_pw, date_a);
+        // RAM / CPU / GPU pills open Task Manager; their popup grows out of those beside the first.
+        let sys_rects = [ram_x, cpu_x, gpu_x].map(|x| rect_at(x, sys_pw, 1.0));
+        self.bar_sys_rects = sys_rects;
+        let sys_side = [P_RAM, P_CPU, P_GPU].into_iter().find(|&p| show[p]).map(side_of);
+        self.bar_sys_rect = [P_RAM, P_CPU, P_GPU]
+            .into_iter()
+            .zip(sys_rects)
+            .filter(|&(p, _)| Some(side_of(p)) == sys_side)
+            .filter_map(|(_, r)| r)
+            .reduce(union_rectf);
         // Popups that open on hover leave the click for the pill's own action; without hover the
         // click opens them.
         let hover_opens = self.config.hover_to_open;
@@ -6571,55 +6689,33 @@ impl UiState {
                 WidgetAction::BarPopToggle(k)
             }
         };
-        if show_sys {
-            for &x in sys_x {
-                self.widgets.push(HitItem {
-                    rect: RectF { x, y, w: sys_pw, h },
-                    action: pill_action(BarPop::SysMon, WidgetAction::OpenTaskManager),
-                });
+        for rect in sys_rects.into_iter().flatten() {
+            self.widgets.push(HitItem {
+                rect: self.bar_reach(rect),
+                action: pill_action(BarPop::SysMon, WidgetAction::OpenTaskManager),
+            });
+        }
+        let bin_rect = rect_at(bin_x, bin_pw, bin_a);
+        let wifi_rect = rect_at(wifi_x, wifi_pw, wifi_a);
+        let bt_rect = rect_at(bt_x, bt_pw, bt_a);
+        self.bar_tray_rect = rect_at(tray_x, tray_pw, tray_a);
+        let kbd_rect = rect_at(kbd_x, kbd_pw, kbd_a);
+        let dots_rect = rect_at(dots_x, dots_pw, dots_a);
+        self.bar_pills = [bin_rect, kbd_rect, bt_rect, wifi_rect, self.bar_sys_rect, self.bar_tray_rect, dots_rect];
+        let hits = [
+            (bin_rect, pill_action(BarPop::Trash, WidgetAction::OpenRecycleBin)),
+            (self.bar_date_rect.filter(|_| !hover_opens), WidgetAction::CalToggle),
+            (kbd_rect, pill_action(BarPop::Kbd, WidgetAction::KbdNext)),
+            (wifi_rect, WidgetAction::BarPopToggle(BarPop::Wifi)),
+            (bt_rect, WidgetAction::BarPopToggle(BarPop::Bluetooth)),
+            (self.bar_tray_rect, WidgetAction::BarPopToggle(BarPop::Tray)),
+            (dots_rect, WidgetAction::BarPopToggle(BarPop::Privacy)),
+        ];
+        for (rect, action) in hits {
+            if let Some(rect) = rect {
+                let rect = self.bar_reach(rect);
+                self.widgets.push(HitItem { rect, action });
             }
-        }
-        let bin_rect = bin_x.filter(|_| bin_a > 0.5).map(|x| RectF { x, y, w: bin_pw, h });
-        let wifi_rect = wifi_x.filter(|_| wifi_a > 0.5).map(|x| RectF { x, y, w: wifi_pw, h });
-        let bt_rect = bt_x.filter(|_| bt_a > 0.5).map(|x| RectF { x, y, w: bt_pw, h });
-        self.bar_tray_rect = tray_x.filter(|_| tray_a > 0.5).map(|x| RectF { x, y, w: tray_pw, h });
-        let kbd_rect = kbd_x.filter(|_| kbd_a > 0.5).map(|x| RectF { x, y, w: kbd_pw, h });
-        self.bar_pills = [bin_rect, kbd_rect, bt_rect, wifi_rect, self.bar_sys_rect, self.bar_tray_rect];
-        if let Some(rect) = bin_rect {
-            self.widgets.push(HitItem {
-                rect,
-                action: pill_action(BarPop::Trash, WidgetAction::OpenRecycleBin),
-            });
-        }
-        if let Some(rect) = self.bar_date_rect.filter(|_| !hover_opens) {
-            self.widgets.push(HitItem {
-                rect,
-                action: WidgetAction::CalToggle,
-            });
-        }
-        if let Some(rect) = kbd_rect {
-            self.widgets.push(HitItem {
-                rect,
-                action: pill_action(BarPop::Kbd, WidgetAction::KbdNext),
-            });
-        }
-        if let Some(rect) = wifi_rect {
-            self.widgets.push(HitItem {
-                rect,
-                action: WidgetAction::BarPopToggle(BarPop::Wifi),
-            });
-        }
-        if let Some(rect) = bt_rect {
-            self.widgets.push(HitItem {
-                rect,
-                action: WidgetAction::BarPopToggle(BarPop::Bluetooth),
-            });
-        }
-        if let Some(rect) = self.bar_tray_rect {
-            self.widgets.push(HitItem {
-                rect,
-                action: WidgetAction::BarPopToggle(BarPop::Tray),
-            });
         }
 
         if r.push_bar_clip() {
@@ -6646,61 +6742,75 @@ impl UiState {
             let white = Rgba::new(1.0, 1.0, 1.0, 0.96);
             let mid_y = y + h * 0.5;
 
-            if show_sys {
-                for (&x, (label, pct)) in sys_x.iter().zip([("RAM", ram), ("CPU", cpu), ("GPU", gpu)]) {
-                    pill(r, x, sys_pw);
-                    let ring_col = if pct >= 90 {
-                        Rgba::u8(248, 113, 113, 0.98)
-                    } else if pct >= 70 {
-                        Rgba::u8(251, 191, 36, 0.98)
-                    } else {
-                        accent.with_alpha(0.98)
-                    };
-                    // Content centered in the fixed-width pill (by its real width).
-                    let val = format!("{pct}%");
-                    let lw = r.measure_text_width(label, family, l_sz, lw_b);
-                    let vw = r.measure_text_width(&val, family, v_sz, fw);
-                    let content_w = ring_d + 7.0 + lw + 5.0 + vw;
-                    let cx0 = x + ((sys_pw - content_w) * 0.5).max(0.0);
-                    let rcx = cx0 + ring_d * 0.5;
-                    draw_usage_ring(r, rcx, mid_y, ring_d * 0.5 - 1.5, 2.6, pct as f32 / 100.0, ring_col);
-                    let lx = cx0 + ring_d + 7.0;
-                    draw_pill_text(
-                    r,
-                        label,
-                        lx,
-                        y,
-                        f.lbl_w + 4.0,
-                        h,
-                        family,
-                        l_sz,
-                        lw_b,
-                        Rgba::new(1.0, 1.0, 1.0, 0.62),
-                        TextAlign::Left,
-                    );
-                    draw_pill_text(
-                    r,
-                        &val,
-                        lx + lw + 5.0,
-                        y,
-                        f.val_w + 4.0,
-                        h,
-                        family,
-                        v_sz,
-                        fw,
-                        white,
-                        TextAlign::Left,
-                    );
+            let sys = [(ram_x, "RAM", ram), (cpu_x, "CPU", cpu), (gpu_x, "GPU", gpu)];
+            for (i, (x, label, pct)) in sys.into_iter().enumerate() {
+                let Some(x) = x.filter(|_| sys_a[i] > 0.01) else {
+                    continue;
+                };
+                if sys_a[i] < 0.995 {
+                    r.push_opacity_layer_in(sys_a[i], (x - 12.0 * u, y - 8.0 * u, sys_pw + 24.0 * u, h + 26.0 * u));
+                }
+                pill(r, x, sys_pw);
+                let ring_col = if pct >= 90 {
+                    Rgba::u8(248, 113, 113, 0.98)
+                } else if pct >= 70 {
+                    Rgba::u8(251, 191, 36, 0.98)
+                } else {
+                    accent.with_alpha(0.98)
+                };
+                // Content centered in the fixed-width pill (by its real width).
+                let val = format!("{pct}%");
+                let lw = r.measure_text_width(label, family, l_sz, lw_b);
+                let vw = r.measure_text_width(&val, family, v_sz, fw);
+                let content_w = ring_d + 12.0 * u + lw + vw;
+                let cx0 = x + ((sys_pw - content_w) * 0.5).max(0.0);
+                let rcx = cx0 + ring_d * 0.5;
+                draw_usage_ring(r, rcx, mid_y, ring_d * 0.5 - 1.5 * u, 2.6 * u, pct as f32 / 100.0, ring_col);
+                let lx = cx0 + ring_d + 7.0 * u;
+                draw_pill_text(
+                r,
+                    label,
+                    lx,
+                    y,
+                    f.lbl_w + 4.0,
+                    h,
+                    family,
+                    l_sz,
+                    lw_b,
+                    Rgba::new(1.0, 1.0, 1.0, 0.62),
+                    TextAlign::Left,
+                );
+                draw_pill_text(
+                r,
+                    &val,
+                    lx + lw + 5.0 * u,
+                    y,
+                    f.val_w + 4.0,
+                    h,
+                    family,
+                    v_sz,
+                    fw,
+                    white,
+                    TextAlign::Left,
+                );
+                if sys_a[i] < 0.995 {
+                    r.pop_layer();
                 }
             }
-            if let Some(x) = dots_x {
+            if let Some(x) = dots_x.filter(|_| dots_a > 0.01) {
+                if dots_a < 0.995 {
+                    r.push_opacity_layer_in(dots_a, (x - 12.0 * u, y - 8.0 * u, dots_pw + 24.0 * u, h + 26.0 * u));
+                }
                 pill(r, x, dots_pw);
                 let green = cam_on.then_some(Rgba::u8(34, 197, 94, 1.0));
                 let orange = mic_on.then_some(Rgba::u8(251, 146, 60, 1.0));
                 for (i, col) in [green, orange].into_iter().flatten().enumerate() {
-                    let dx = x + h * 0.5 + i as f32 * 13.0;
-                    r.fill_circle(dx, mid_y, 6.0, col.with_alpha(0.28));
-                    r.fill_circle(dx, mid_y, 3.6, col);
+                    let dx = x + h * 0.5 + i as f32 * 13.0 * u;
+                    r.fill_circle(dx, mid_y, 6.0 * u, col.with_alpha(0.28));
+                    r.fill_circle(dx, mid_y, 3.6 * u, col);
+                }
+                if dots_a < 0.995 {
+                    r.pop_layer();
                 }
             }
             // Active window title
@@ -6712,8 +6822,8 @@ impl UiState {
                     if let Some((_, Some(art))) = &self.active_icon {
                         let k = r.px_scale();
                         let ix = (title_x * k).round() / k;
-                        let iy = ((mid_y - 8.0) * k).round() / k;
-                        r.draw_art_cover(art, ix, iy, 16.0, 16.0, 0.0);
+                        let iy = ((mid_y - 8.0 * u) * k).round() / k;
+                        r.draw_art_cover(art, ix, iy, 16.0 * u, 16.0 * u, 0.0);
                     }
                 }
                 draw_pill_text(
@@ -6736,13 +6846,13 @@ impl UiState {
             // Tray button: chevron down
             if let Some(tray_x) = tray_x.filter(|_| tray_a > 0.01) {
                 if tray_a < 0.995 {
-                    r.push_opacity_layer_in(tray_a, (tray_x - 12.0, y - 8.0, tray_pw + 24.0, h + 26.0));
+                    r.push_opacity_layer_in(tray_a, (tray_x - 12.0 * u, y - 8.0 * u, tray_pw + 24.0 * u, h + 26.0 * u));
                 }
                 pill(r, tray_x, tray_pw);
                 let cx = tray_x + tray_pw * 0.5;
                 let col = r.ink(Rgba::new(1.0, 1.0, 1.0, 0.92));
-                let chevron = [(cx - 4.5, mid_y - 2.0), (cx, mid_y + 2.5), (cx + 4.5, mid_y - 2.0)];
-                r.draw_with_glow(col, |r| r.draw_polyline(&chevron, 1.8, col));
+                let chevron = [(cx - 4.5 * u, mid_y - 2.0 * u), (cx, mid_y + 2.5 * u), (cx + 4.5 * u, mid_y - 2.0 * u)];
+                r.draw_with_glow(col, |r| r.draw_polyline(&chevron, 1.8 * u, col));
                 if tray_a < 0.995 {
                     r.pop_layer();
                 }
@@ -6750,19 +6860,20 @@ impl UiState {
             // Recycle Bin
             if let Some(bin_x) = bin_x.filter(|_| bin_a > 0.01) {
                 if bin_a < 0.995 {
-                    r.push_opacity_layer_in(bin_a, (bin_x - 12.0, y - 8.0, bin_pw + 24.0, h + 26.0));
+                    r.push_opacity_layer_in(bin_a, (bin_x - 12.0 * u, y - 8.0 * u, bin_pw + 24.0 * u, h + 26.0 * u));
                 }
                 pill(r, bin_x, bin_pw);
-                let cx0 = bin_x + ((bin_pw - (14.0 + 6.0 + bin_tw)) * 0.5).max(0.0);
-                r.draw_with_glow(white, |r| draw_trash_icon(r, cx0 + 7.0, mid_y, Rgba::new(1.0, 1.0, 1.0, 0.92)));
-                draw_pill_text(r, &bin_txt, cx0 + 20.0, y, bin_tw + 4.0, h, family, b_sz, fw, white, TextAlign::Left);
+                let cx0 = bin_x + ((bin_pw - (20.0 * u + bin_tw)) * 0.5).max(0.0);
+                let ink = Rgba::new(1.0, 1.0, 1.0, 0.92);
+                r.draw_with_glow(white, |r| draw_trash_icon(r, cx0 + 7.0 * u, mid_y, u, ink));
+                draw_pill_text(r, &bin_txt, cx0 + 20.0 * u, y, bin_tw + 4.0, h, family, b_sz, fw, white, TextAlign::Left);
                 if bin_a < 0.995 {
                     r.pop_layer();
                 }
             }
             if let (Some(x), Some(t)) = (kbd_x.filter(|_| kbd_a > 0.01), kbd_txt.as_deref()) {
                 if kbd_a < 0.995 {
-                    r.push_opacity_layer_in(kbd_a, (x - 12.0, y - 8.0, kbd_pw + 24.0, h + 26.0));
+                    r.push_opacity_layer_in(kbd_a, (x - 12.0 * u, y - 8.0 * u, kbd_pw + 24.0 * u, h + 26.0 * u));
                 }
                 pill(r, x, kbd_pw);
                 draw_pill_text(r, t, x, y, kbd_pw, h, family, b_sz, fw, white, TextAlign::Center);
@@ -6772,18 +6883,18 @@ impl UiState {
             }
             if let Some(x) = bt_x.filter(|_| bt_a > 0.01) {
                 if bt_a < 0.995 {
-                    r.push_opacity_layer_in(bt_a, (x - 12.0, y - 8.0, bt_pw + 24.0, h + 26.0));
+                    r.push_opacity_layer_in(bt_a, (x - 12.0 * u, y - 8.0 * u, bt_pw + 24.0 * u, h + 26.0 * u));
                 }
                 pill(r, x, bt_pw);
-                let cx0 = x + ((bt_pw - (10.0 + if bt_tw > 0.0 { 6.0 + bt_tw } else { 0.0 })) * 0.5).max(0.0);
+                let cx0 = x + ((bt_pw - (10.0 * u + if bt_tw > 0.0 { 6.0 * u + bt_tw } else { 0.0 })) * 0.5).max(0.0);
                 let icol = if bt_on == Some(true) {
                     Rgba::new(1.0, 1.0, 1.0, 0.95)
                 } else {
                     Rgba::new(1.0, 1.0, 1.0, 0.40)
                 };
-                r.draw_with_glow(icol, |r| draw_bt_icon(r, cx0 + 5.0, mid_y, 0.85, icol));
+                r.draw_with_glow(icol, |r| draw_bt_icon(r, cx0 + 5.0 * u, mid_y, 0.85 * u, icol));
                 if let Some(t) = bt_txt.as_deref() {
-                    draw_pill_text(r, t, cx0 + 16.0, y, bt_tw + 4.0, h, family, b_sz, fw, white, TextAlign::Left);
+                    draw_pill_text(r, t, cx0 + 16.0 * u, y, bt_tw + 4.0, h, family, b_sz, fw, white, TextAlign::Left);
                 }
                 if bt_a < 0.995 {
                     r.pop_layer();
@@ -6791,16 +6902,16 @@ impl UiState {
             }
             if let Some(x) = wifi_x.filter(|_| wifi_a > 0.01) {
                 if wifi_a < 0.995 {
-                    r.push_opacity_layer_in(wifi_a, (x - 12.0, y - 8.0, wifi_pw + 24.0, h + 26.0));
+                    r.push_opacity_layer_in(wifi_a, (x - 12.0 * u, y - 8.0 * u, wifi_pw + 24.0 * u, h + 26.0 * u));
                 }
                 pill(r, x, wifi_pw);
-                let cx0 = x + ((wifi_pw - (18.0 + if wifi_tw > 0.0 { 6.0 + wifi_tw } else { 0.0 })) * 0.5).max(0.0);
+                let cx0 = x + ((wifi_pw - (18.0 * u + if wifi_tw > 0.0 { 6.0 * u + wifi_tw } else { 0.0 })) * 0.5).max(0.0);
                 let off = Rgba::new(1.0, 1.0, 1.0, 0.28);
                 r.draw_with_glow(white, |r| {
-                    draw_wifi_icon(r, cx0 + 9.0, mid_y + 6.3, 0.85, wifi_bars_n, white.with_alpha(0.95), off);
+                    draw_wifi_icon(r, cx0 + 9.0 * u, mid_y + 6.3 * u, 0.85 * u, wifi_bars_n, white.with_alpha(0.95), off);
                 });
                 if let Some(t) = ssid_txt.as_deref() {
-                    draw_pill_text(r, t, cx0 + 24.0, y, wifi_tw + 4.0, h, family, b_sz, fw, white, TextAlign::Left);
+                    draw_pill_text(r, t, cx0 + 24.0 * u, y, wifi_tw + 4.0, h, family, b_sz, fw, white, TextAlign::Left);
                 }
                 if wifi_a < 0.995 {
                     r.pop_layer();
@@ -6808,7 +6919,7 @@ impl UiState {
             }
             if let Some(x) = bat_x.filter(|_| bat_a > 0.01) {
                 if bat_a < 0.995 {
-                    r.push_opacity_layer_in(bat_a, (x - 12.0, y - 8.0, bat_pw + 24.0, h + 26.0));
+                    r.push_opacity_layer_in(bat_a, (x - 12.0 * u, y - 8.0 * u, bat_pw + 24.0 * u, h + 26.0 * u));
                 }
                 pill(r, x, bat_pw);
                 let pct = self.stats.battery_percent;
@@ -6816,14 +6927,14 @@ impl UiState {
                 // Icon (18 + terminal nub) + gap + text, centered in the fixed-width pill.
                 let txt = format!("{pct}%");
                 let tw = r.measure_text_width(&txt, family, b_sz, fw);
-                let icon_w = 20.0;
-                let ix = x + ((bat_pw - (icon_w + 5.0 + tw)) * 0.5).max(0.0);
+                let icon_w = 20.0 * u;
+                let ix = x + ((bat_pw - (icon_w + 5.0 * u + tw)) * 0.5).max(0.0);
                 let col = bat.color();
-                r.draw_with_glow(col, |r| draw_battery_icon(r, ix, mid_y, 1.0, bat));
+                r.draw_with_glow(col, |r| draw_battery_icon(r, ix, mid_y, u, bat));
                 draw_pill_text(
                     r,
                     &txt,
-                    ix + icon_w + 5.0,
+                    ix + icon_w + 5.0 * u,
                     y,
                     f.pct_w + 4.0,
                     h,
@@ -6839,7 +6950,7 @@ impl UiState {
             }
             if let Some(x) = date_x.filter(|_| date_a > 0.01) {
                 if date_a < 0.995 {
-                    r.push_opacity_layer_in(date_a, (x - 12.0, y - 8.0, date_pw + 24.0, h + 26.0));
+                    r.push_opacity_layer_in(date_a, (x - 12.0 * u, y - 8.0 * u, date_pw + 24.0 * u, h + 26.0 * u));
                 }
                 pill(r, x, date_pw);
                 draw_pill_text(
@@ -6861,7 +6972,7 @@ impl UiState {
             }
             if let Some(x) = time_x.filter(|_| time_a > 0.01) {
                 if time_a < 0.995 {
-                    r.push_opacity_layer_in(time_a, (x - 12.0, y - 8.0, time_pw + 24.0, h + 26.0));
+                    r.push_opacity_layer_in(time_a, (x - 12.0 * u, y - 8.0 * u, time_pw + 24.0 * u, h + 26.0 * u));
                 }
                 pill(r, x, time_pw);
                 draw_tabular_time(r, &time_str, x, y, time_pw, h, family, t_sz, fw, white, f.digit_w, f.colon_w);
@@ -7730,9 +7841,7 @@ impl UiState {
             return false;
         }
         let now = Instant::now();
-        let pill_at = BarPop::ALL
-            .into_iter()
-            .find(|k| self.bar_pills[k.idx()].is_some_and(|r| r.contains(x, y)));
+        let pill_at = BarPop::ALL.into_iter().find(|&k| self.bar_pills_hit(k, x, y));
         let over_pop = match (self.bar_pop, self.pop_rect.filter(|_| self.pop_t > 0.05)) {
             (Some(k), Some(p)) if self.pop_open => {
                 p.contains(x, y)
@@ -7809,7 +7918,7 @@ impl UiState {
             self.wifi_menu = None;
             self.dirty = true;
         }
-        let on_tray = self.bar_tray_rect.is_some_and(|r| r.contains(x, y));
+        let on_tray = self.bar_tray_rect.is_some_and(|r| self.bar_reach(r).contains(x, y));
         pill_at.is_some() || over_pop || on_tray || aiming
     }
 
@@ -8050,6 +8159,10 @@ impl UiState {
                 let ph = (62.0 + rows * TRAY_CELL + 40.0).min(self.pop_max_h);
                 (TRAY_CELL * cols as f32 + 32.0, ph)
             }
+            BarPop::Privacy => {
+                let n = [&self.stats.camera_use, &self.stats.mic_use].iter().filter(|u| u.active).count();
+                (320.0, 44.0 + n.max(1) as f32 * 52.0)
+            }
             BarPop::SysMon => {
                 let n = if self.sysmon_show_hidden {
                     self.config.sysmon_hidden.len().clamp(1, 6)
@@ -8118,6 +8231,7 @@ impl UiState {
                 BarPop::Bluetooth => self.draw_pop_bt(r, rc, family, fscale, crisp, accent, ca, lang, live),
                 BarPop::SysMon => self.draw_pop_sysmon(r, rc, family, fscale, crisp, accent, ca, lang, live),
                 BarPop::Tray => self.draw_pop_tray(r, rc, family, fscale, crisp, ca, lang, live),
+                BarPop::Privacy => self.draw_pop_privacy(r, rc, family, fscale, crisp, ca, lang),
             }
             r.pop_rect_clip();
         }
@@ -8245,6 +8359,38 @@ impl UiState {
         r.draw_text(label, btn.x, btn.y, btn.w, btn.h, family, 12.0 * fscale, 600, Rgba::new(1.0, 1.0, 1.0, 0.95 * ca), TextAlign::Center, crisp);
         if live {
             self.widgets.push(HitItem { rect: btn, action });
+        }
+    }
+
+    /// The camera and microphone in use: each one's name and the apps using it.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_pop_privacy(&self, r: &mut NativeRenderer, rc: RectF, family: &str, fscale: f32, crisp: bool, ca: f32, lang: Lang) {
+        let (title, cam, mic, unknown) = match lang {
+            Lang::Vi => ("Đang sử dụng", "Camera", "Micro", "Không rõ ứng dụng"),
+            Lang::Zh => ("正在使用", "摄像头", "麦克风", "未知应用"),
+            Lang::En => ("In use", "Camera", "Microphone", "Unknown app"),
+        };
+        let pad = 18.0;
+        let text_w = rc.w - pad * 2.0 - 22.0;
+        let dim = Rgba::new(1.0, 1.0, 1.0, 0.62 * ca);
+        r.draw_text(title, rc.x + pad, rc.y + 18.0, rc.w - pad * 2.0, 20.0, family, 14.0 * fscale, 700, dim, TextAlign::Left, crisp);
+        let rows = [
+            (&self.stats.camera_use, cam, Rgba::u8(34, 197, 94, 1.0)),
+            (&self.stats.mic_use, mic, Rgba::u8(251, 146, 60, 1.0)),
+        ];
+        let mut y = rc.y + 50.0;
+        for (u, kind, col) in rows.into_iter().filter(|(u, ..)| u.active) {
+            let (cx, cy) = (rc.x + pad + 6.0, y + 12.0);
+            r.fill_circle(cx, cy, 6.0, col.with_alpha(0.28 * ca));
+            r.fill_circle(cx, cy, 3.6, col.with_alpha(ca));
+            let tx = rc.x + pad + 22.0;
+            let name = if u.device.is_empty() { kind.to_string() } else { ellipsize_chars(&u.device, 36) };
+            let white = Rgba::new(1.0, 1.0, 1.0, 0.96 * ca);
+            r.draw_text(&name, tx, y + 2.0, text_w, 20.0, family, 13.5 * fscale, 700, white, TextAlign::Left, crisp);
+            let apps = if u.apps.is_empty() { unknown.to_string() } else { ellipsize_chars(&u.apps.join(", "), 40) };
+            let soft = Rgba::new(1.0, 1.0, 1.0, 0.70 * ca);
+            r.draw_text(&apps, tx, y + 23.0, text_w, 18.0, family, 12.0 * fscale, 500, soft, TextAlign::Left, crisp);
+            y += 52.0;
         }
     }
 
@@ -8455,7 +8601,7 @@ impl UiState {
                 right -= 8.0;
             }
             if n.secured {
-                draw_lock_icon(r, right - 6.0, mid - 2.0, true, white(0.55));
+                draw_lock_icon(r, right - 6.0, mid - 2.0, white(0.55));
                 right -= 16.0;
             }
             let tx = row.x + 36.0;
@@ -9533,32 +9679,13 @@ impl UiState {
             });
         }
 
-        // Top Bar: the lock button locks the PC (shown closed, not highlighted).
-        let lock_active = self.config.lock_position && !self.bar_mode;
         let lock_hov = lock_rect.contains(self.mouse_x, self.mouse_y);
-        r.draw_glass_circle_btn(
-            lock_rect.x + 13.5,
-            lock_rect.y + 13.5,
-            13.5,
-            lock_hov,
-            lock_active,
-            false,
-            accent,
-        );
-        draw_lock_icon(
-            r,
-            lock_rect.x + 13.5,
-            lock_rect.y + 13.5,
-            lock_active || self.bar_mode,
-            if lock_active {
-                accent
-            } else {
-                Rgba::new(1.0, 1.0, 1.0, 0.94)
-            },
-        );
+        let (lx, ly) = (lock_rect.x + 13.5, lock_rect.y + 13.5);
+        r.draw_glass_circle_btn(lx, ly, 13.5, lock_hov, false, false, accent);
+        draw_lock_icon(r, lx, ly, Rgba::new(1.0, 1.0, 1.0, 0.94));
         self.widgets.push(HitItem {
             rect: lock_rect,
-            action: WidgetAction::ToggleLockPosition,
+            action: WidgetAction::LockPc,
         });
 
         let out_hov = out_rect.contains(self.mouse_x, self.mouse_y);
@@ -11298,17 +11425,16 @@ fn draw_visualizer_scaled(
     }
 }
 
-fn draw_lock_icon(r: &NativeRenderer, cx: f32, cy: f32, locked: bool, color: Rgba) {
+fn draw_lock_icon(r: &NativeRenderer, cx: f32, cy: f32, color: Rgba) {
     let color = r.ink(color);
     // Crisp padlock body
     r.fill_rounded_rect(cx - 4.6, cy - 0.6, 9.2, 6.6, 1.8, color);
-    // Shackle arch (closed when locked, lifted slightly right when unlocked)
-    let sh_y = if locked { cy - 0.6 } else { cy - 2.2 };
+    // Shackle arch
     r.draw_line(cx - 2.6, cy - 0.6, cx - 2.6, cy - 3.6, 1.45, color);
     r.draw_line(cx - 2.6, cy - 3.6, cx - 1.2, cy - 5.2, 1.45, color);
     r.draw_line(cx - 1.2, cy - 5.2, cx + 1.2, cy - 5.2, 1.45, color);
     r.draw_line(cx + 1.2, cy - 5.2, cx + 2.6, cy - 3.6, 1.45, color);
-    r.draw_line(cx + 2.6, cy - 3.6, cx + 2.6, sh_y, 1.45, color);
+    r.draw_line(cx + 2.6, cy - 3.6, cx + 2.6, cy - 0.6, 1.45, color);
 }
 
 /// Points of an arc around (cx, cy), from angle `a0` to `a1` (radians, clockwise from the right).
@@ -11870,22 +11996,16 @@ fn draw_bt_icon(r: &NativeRenderer, cx: f32, cy: f32, s: f32, col: Rgba) {
 }
 
 /// Recycle-bin can centered at (cx, cy).
-fn draw_trash_icon(r: &NativeRenderer, cx: f32, cy: f32, col: Rgba) {
+/// Recycle Bin icon at size `s` (1.0 = 12 DIPs wide).
+fn draw_trash_icon(r: &NativeRenderer, cx: f32, cy: f32, s: f32, col: Rgba) {
     let col = r.ink(col);
-    r.draw_line(cx - 6.0, cy - 4.5, cx + 6.0, cy - 4.5, 1.6, col);
-    r.draw_line(cx - 2.0, cy - 6.5, cx + 2.0, cy - 6.5, 1.6, col);
-    r.draw_polyline(
-        &[
-            (cx - 4.8, cy - 3.0),
-            (cx - 4.0, cy + 6.5),
-            (cx + 4.0, cy + 6.5),
-            (cx + 4.8, cy - 3.0),
-        ],
-        1.6,
-        col,
-    );
-    r.draw_line(cx - 1.4, cy - 1.2, cx - 1.2, cy + 4.2, 1.2, col);
-    r.draw_line(cx + 1.4, cy - 1.2, cx + 1.2, cy + 4.2, 1.2, col);
+    let p = |x: f32, y: f32| (cx + x * s, cy + y * s);
+    let line = |a: (f32, f32), b: (f32, f32), w: f32| r.draw_line(a.0, a.1, b.0, b.1, w * s, col);
+    line(p(-6.0, -4.5), p(6.0, -4.5), 1.6);
+    line(p(-2.0, -6.5), p(2.0, -6.5), 1.6);
+    r.draw_polyline(&[p(-4.8, -3.0), p(-4.0, 6.5), p(4.0, 6.5), p(4.8, -3.0)], 1.6 * s, col);
+    line(p(-1.4, -1.2), p(-1.2, 4.2), 1.2);
+    line(p(1.4, -1.2), p(1.2, 4.2), 1.2);
 }
 
 /// Sparkline of `vals` in the box; `max` <= 0 scales to the largest value.
@@ -12472,6 +12592,32 @@ fn measure_space_width(r: &mut NativeRenderer, family: &str, size: f32, weight: 
     .max(size * 0.24)
 }
 
+/// Top Bar: a lyric line that would wrap into 3+ lines is put on 2 lines as wide as the room, its
+/// text smaller step by step (down to 70%) until it fits; still too long, the second line ends in "…".
+fn wrap_lyric_two_lines(r: &mut NativeRenderer, text: &str, w: f32, family: &str, size: f32, weight: u16) -> WrappedBlock {
+    let mut fit = 1.0;
+    let mut blk = score_wrap_lyric_dp(r, text, w, w, family, size, weight);
+    while blk.lines.len() > 2 && fit > 0.71 {
+        fit -= 0.06;
+        blk = score_wrap_lyric_dp(r, text, w, w, family, size * fit, weight);
+    }
+    if blk.lines.len() > 2 {
+        let sz = blk.fit_sz;
+        let mut second: Vec<&str> = blk.lines[1..].iter().flat_map(|l| l.split_whitespace()).collect();
+        let mut last = format!("{}…", second.join(" "));
+        while second.len() > 1 && r.measure_text_width(&last, family, sz, weight) > w {
+            second.pop();
+            last = format!("{}…", second.join(" "));
+        }
+        let lw = r.measure_text_width(&last, family, sz, weight);
+        blk.lines.truncate(1);
+        blk.widths.truncate(1);
+        blk.lines.push(last);
+        blk.widths.push(lw.min(w));
+    }
+    blk
+}
+
 fn score_wrap_lyric_dp(
     r: &mut NativeRenderer,
     text: &str,
@@ -12870,72 +13016,6 @@ fn wrap_lyric_to_block(
         lines: parts.iter().take(count).map(|s| (*s).to_string()).collect(),
         widths,
         fit_sz,
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct MagneticSnapResult {
-    pub left: f32,
-    pub top: f32,
-    pub preset: Option<&'static str>,
-}
-
-/// Magnetically snaps a dragged capsule `(left, top, w, h)` in monitor-relative DIPs to canonical
-/// anchor points (top-center, top-left, top-right, taskbar-left, bottom work-area/center/edges)
-/// whenever within `threshold` DIPs.
-#[allow(clippy::too_many_arguments)]
-pub fn compute_magnetic_snap(
-    left: f32,
-    top: f32,
-    w: f32,
-    h: f32,
-    mon_w: f32,
-    mon_h: f32,
-    work_bottom: f32,
-    threshold: f32,
-) -> MagneticSnapResult {
-    let left_edge = 12.0f32;
-    let center_x = ((mon_w - w) * 0.5).max(4.0);
-    let right_edge = (mon_w - w - 12.0).max(4.0);
-
-    let h_targets: [(u8, f32); 3] = [(0, left_edge), (1, center_x), (2, right_edge)];
-    let mut best_h: Option<(u8, f32, f32)> = None;
-    for (idx, tx) in h_targets {
-        let d = (left - tx).abs();
-        if d <= threshold && best_h.is_none_or(|(_, _, bd)| d < bd) {
-            best_h = Some((idx, tx, d));
-        }
-    }
-
-    let top_edge = 10.0f32;
-    let tb_h = (mon_h - work_bottom).max(48.0);
-    let tb_top = (mon_h - tb_h).max(0.0);
-    let tb_pill_top = (tb_top + (tb_h - h) * 0.5).clamp(4.0, (mon_h - h - 2.0).max(4.0));
-    let work_pill_top = (work_bottom - h - 8.0).clamp(4.0, (mon_h - h - 4.0).max(4.0));
-
-    let v_targets: [(u8, f32); 3] = [(0, top_edge), (1, tb_pill_top), (2, work_pill_top)];
-    let mut best_v: Option<(u8, f32, f32)> = None;
-    for (idx, ty) in v_targets {
-        let d = (top - ty).abs();
-        if d <= threshold && best_v.is_none_or(|(_, _, bd)| d < bd) {
-            best_v = Some((idx, ty, d));
-        }
-    }
-
-    let snapped_left = best_h.map(|(_, tx, _)| tx).unwrap_or(left);
-    let snapped_top = best_v.map(|(_, ty, _)| ty).unwrap_or(top);
-    let preset = match (best_h.map(|x| x.0), best_v.map(|y| y.0)) {
-        (Some(1), Some(0)) => Some("top-center"),
-        (Some(0), Some(0)) => Some("top-left"),
-        (Some(2), Some(0)) => Some("top-right"),
-        (Some(0), Some(1)) => Some("taskbar-left"),
-        _ => None,
-    };
-
-    MagneticSnapResult {
-        left: snapped_left,
-        top: snapped_top,
-        preset,
     }
 }
 
@@ -13398,68 +13478,5 @@ mod tests {
         let mut ui2 = UiState::new(AppConfig::default(), hw);
         assert!(ui2.on_files_dropped(vec!["   ".to_string()]).is_empty());
         assert!(!ui2.expanded);
-    }
-
-    #[test]
-    fn auto_hide_edge_tucks_to_slim_lip_and_widens_hover_trigger() {
-        let cfg = AppConfig {
-            auto_hide_edge: true,
-            ..Default::default()
-        };
-        let hw = HardwareProfile {
-            detected_refresh_hz: 60,
-            effective_fps_target: 60,
-            effective_hit_test_hz: 60,
-            cpu_cores: 4,
-            total_ram_gb: 8.0,
-            app_ram_mb: 10.0,
-        };
-        let mut ui = UiState::new(cfg, hw);
-        ui.set_anchor(false, 1);
-        assert!(ui.is_edge_tucked());
-        let (tw, th, _tr) = ui.target_size();
-        assert!((th - 4.5).abs() < 0.01);
-        ui.capsule_rect = RectF {
-            x: ui.target_x(tw),
-            y: ui.capsule_y(th),
-            w: tw,
-            h: th,
-        };
-        assert!(ui.capsule_rect.y <= 2.5);
-        let hit = ui.hover_hit_rect();
-        assert!(hit.y <= 0.1 && hit.h >= 14.0 && hit.w >= 140.0);
-
-        ui.on_hover_enter();
-        assert!(!ui.is_edge_tucked());
-        // Once revealed (pill at y=12, h=36), top-edge cursor (y=4) MUST stay inside hover_hit_rect
-        // so holding the cursor at the top monitor bezel never oscillates open/closed!
-        ui.capsule_rect = RectF {
-            x: ui.target_x(210.0),
-            y: 12.0,
-            w: 210.0,
-            h: 36.0,
-        };
-        let revealed_hit = ui.hover_hit_rect();
-        assert!(revealed_hit.y <= 0.1);
-        assert!(revealed_hit.contains(ui.capsule_rect.x + 105.0, 4.0));
-        assert!(revealed_hit.contains(ui.capsule_rect.x + 105.0, 30.0));
-        assert!(!revealed_hit.contains(ui.capsule_rect.x + 105.0, 56.0));
-    }
-
-    #[test]
-    fn magnetic_snap_clicks_to_canonical_anchors_and_edges() {
-        let top_c = compute_magnetic_snap(855.0, 18.0, 200.0, 36.0, 1920.0, 1080.0, 1032.0, 24.0);
-        assert_eq!(top_c.preset, Some("top-center"));
-        assert!((top_c.left - 860.0).abs() < 0.01);
-        assert!((top_c.top - 10.0).abs() < 0.01);
-
-        let tb_l = compute_magnetic_snap(18.0, 1044.0, 200.0, 36.0, 1920.0, 1080.0, 1032.0, 24.0);
-        assert_eq!(tb_l.preset, Some("taskbar-left"));
-        assert!((tb_l.left - 12.0).abs() < 0.01);
-
-        let free = compute_magnetic_snap(420.0, 360.0, 200.0, 36.0, 1920.0, 1080.0, 1032.0, 24.0);
-        assert_eq!(free.preset, None);
-        assert!((free.left - 420.0).abs() < 0.01);
-        assert!((free.top - 360.0).abs() < 0.01);
     }
 }
