@@ -1,6 +1,6 @@
 [package]
 name = "dynamic-rust"
-version = "1.2.0"
+version = "1.3.0"
 description = "A liquid glass top bar with a music island for Windows, based on Rustamic (Dynamic Rust)"
 authors = ["AndrewNg (AndrewQng) <https://github.com/AndrewQng>"]
 license = "GPL-3.0-only"

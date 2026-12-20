@@ -106,6 +106,9 @@ pub struct Strings {
 
     pub hover_open_title: &'static str,
     pub hover_open_sub: &'static str,
+    /// A pill's popup: opens when hovered / on a click.
+    pub open_hover: &'static str,
+    pub open_click: &'static str,
     pub hover_delay_title: &'static str,
     pub instant_collapse_title: &'static str,
     pub instant_collapse_sub: &'static str,
@@ -330,6 +333,8 @@ const EN: Strings = Strings {
 
     hover_open_title: "Hover to Auto-Open",
     hover_open_sub: "Music, calendar, Wi-Fi... Off: click to open",
+    open_hover: "Hover",
+    open_click: "Click",
     hover_delay_title: "Hover Open Delay",
     instant_collapse_title: "Instant Collapse on Leave",
     instant_collapse_sub: "Off: wait a moment before closing",
@@ -550,6 +555,8 @@ const VI: Strings = Strings {
 
     hover_open_title: "Mở khi di chuột",
     hover_open_sub: "Nhạc, lịch, Wi-Fi… Tắt: bấm để mở",
+    open_hover: "Rê",
+    open_click: "Bấm",
     hover_delay_title: "Thời gian chờ mở",
     instant_collapse_title: "Đóng ngay khi rời chuột",
     instant_collapse_sub: "Tắt: chờ một lúc rồi mới đóng",
@@ -770,6 +777,8 @@ const ZH: Strings = Strings {
 
     hover_open_title: "悬停自动展开",
     hover_open_sub: "音乐、日历、Wi-Fi 等，关闭后需点击打开",
+    open_hover: "悬停",
+    open_click: "点击",
     hover_delay_title: "悬停展开延迟",
     instant_collapse_title: "移出立即收起",
     instant_collapse_sub: "关闭后会稍等片刻再收起",

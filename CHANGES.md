@@ -1,8 +1,26 @@
 # What is different from the original
 
-GlassTopBar is a modified version of [Rustamic (Dynamic Rust)](https://github.com/AndrewQng/DynamicRust) by AndrewNg (AndrewQng), under GPL-3.0-only. It starts from v1.6.1 (commit `86d4586`, 8 December 2026) and was changed between 8 and 18 December 2026. Later versions of the original are not included.
+GlassTopBar is a modified version of [Rustamic (Dynamic Rust)](https://github.com/AndrewQng/DynamicRust) by AndrewNg (AndrewQng), under GPL-3.0-only. It starts from v1.6.1 (commit `86d4586`, 8 December 2026) and was changed between 8 and 20 December 2026. Later versions of the original are not included.
 
 The original commits are still in the history of this repository, so `git diff 86d4586` shows every line that changed.
+
+## 1.3.0, 20 December 2026
+
+New:
+
+- Each pill with a popup (date, RAM/CPU/GPU, Wi-Fi, Bluetooth, keyboard, Recycle Bin, tray, camera and microphone dots) has its own Hover / Click button in Settings, beside its switch. Every pill opens on hover by default. With Hover to Auto-Open off, every popup opens on a click and the buttons are dimmed.
+- Right-clicking the RAM, CPU or GPU pill opens Task Manager.
+
+Changed:
+
+- In the block looks, with the music pill in the middle block, the block itself grows into the music popup and shrinks back into the bar, with no second block left under it.
+- The volume, brightness and Caps Lock / Num Lock notices sit inside the bar and follow Bar Size. In the block looks, the middle block widens to fit them.
+- The scrolling song title in the bar redraws 30 times a second instead of 60, for less GPU use.
+- Settings saved by an older version are kept. A setting that can no longer be read goes back to its default, the others stay, and a copy of the old file is kept next to it.
+
+Fixed:
+
+- The app could close when a long lyric line had to be shrunk below the smallest text size.
 
 ## 1.2.0, 18 December 2026
 

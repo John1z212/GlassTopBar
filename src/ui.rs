@@ -239,6 +239,19 @@ impl BarPop {
     fn idx(self) -> usize {
         self as usize
     }
+
+    /// Its pill's name in `AppConfig::click_pills`.
+    fn key(self) -> &'static str {
+        match self {
+            BarPop::Trash => "bin",
+            BarPop::Kbd => "keyboard",
+            BarPop::Bluetooth => "bluetooth",
+            BarPop::Wifi => "wifi",
+            BarPop::SysMon => "sysmon",
+            BarPop::Tray => "tray",
+            BarPop::Privacy => "privacy",
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -318,6 +331,8 @@ pub enum WidgetAction {
     Look(LookAct),
     /// Top Bar look (one of `config::BAR_STYLES`).
     SetBarStyle(&'static str),
+    /// A Top Bar pill's popup opens on hover / on a click (its name in `click_pills`).
+    ToggleClickOpen(&'static str),
     /// Press on a pill of the order row (index into `config::BAR_PILLS`)
     BarOrderDrag(usize),
     SetAccent(&'static str),
@@ -588,6 +603,9 @@ pub struct UiState {
     /// Top Bar: left edge of the right-side clock/date/battery pills (canvas DIPs).
     /// Top Bar: widest the collapsed Island may be between the pills on both sides.
     bar_island_room: f32,
+    /// Top Bar in blocks, the Island in the middle one: it is opening, open or closing, and the
+    /// block itself grows into it (its glass is the Island's).
+    island_out: bool,
     /// Top Bar: where the Island's middle is (canvas DIPs).
     bar_island_cx: f32,
     /// Top Bar split looks: the glass blocks as drawn (left group, middle, right group), and when
@@ -889,6 +907,7 @@ impl UiState {
             notif_tail: 0,
             notif_chip_w: (u64::MAX, 0.0),
             bar_island_room: CANVAS_W - 24.0,
+            island_out: false,
             bar_island_cx: CANVAS_W * 0.5,
             bar_block_cur: [None; 3],
             bar_block_at: None,
@@ -1294,6 +1313,11 @@ impl UiState {
         }
     }
 
+    /// Size of the volume / system HUD's insides: the bar's in the Top Bar.
+    fn hud_scale(&self) -> f32 {
+        if self.bar_mode { self.bar_size() } else { 1.0 }
+    }
+
     /// Size of the whole Top Bar.
     pub fn bar_size(&self) -> f32 {
         self.config.bar_size.clamp(BAR_SIZE_MIN, BAR_SIZE_MAX)
@@ -1405,9 +1429,9 @@ impl UiState {
     /// Top Bar: how wide the collapsed Island is, at most `max` (what plays needs).
     fn bar_music_w(&self, max: f32) -> f32 {
         if self.is_lyric_pill_active() {
-            self.lyric_pill_measured_w.clamp(150.0 * self.pill_scale(), max)
+            self.lyric_pill_measured_w.max(150.0 * self.pill_scale()).min(max)
         } else {
-            self.idle_measured_w.clamp(92.0, max)
+            self.idle_measured_w.max(92.0).min(max)
         }
     }
 
@@ -1431,6 +1455,12 @@ impl UiState {
             Some(e) if e.y < r.y => RectF { y: e.y, h: r.y + r.h - e.y, ..r },
             _ => r,
         }
+    }
+
+    /// Top Bar: the popup of pill `key` (as in `AppConfig::click_pills`) opens when hovered, not
+    /// on a click.
+    pub fn hover_opens(&self, key: &str) -> bool {
+        self.config.hover_to_open && !self.config.click_pills.iter().any(|p| p == key)
     }
 
     /// Top Bar: cursor is over the RAM / CPU / GPU pills (Island canvas DIPs).
@@ -1506,7 +1536,7 @@ impl UiState {
         // Same open / close timing settings as the Island's music popup.
         if on {
             self.cal_close_at = None;
-            if !self.cal_open && self.config.hover_to_open {
+            if !self.cal_open && self.hover_opens("date") {
                 let delay = self.config.hover_open_delay_ms as u64;
                 if delay == 0 {
                     self.cal_open = true;
@@ -1769,18 +1799,17 @@ impl UiState {
                 }
             };
             (w, h.min(CANVAS_H - 16.0), 26.0 * scale)
-        } else if self.show_vol_hud() {
-            (
-                (288.0 * scale).min(CANVAS_W - 16.0),
-                (46.0 * scale).min(CANVAS_H - 16.0),
-                23.0 * scale,
-            )
-        } else if self.show_system_hud() {
-            (
-                (276.0 * scale).min(CANVAS_W - 16.0),
-                (44.0 * scale).min(CANVAS_H - 16.0),
-                22.0 * scale,
-            )
+        } else if self.show_vol_hud() || self.show_system_hud() {
+            let w = if self.show_vol_hud() { 288.0 } else { 276.0 };
+            if self.bar_mode {
+                // Top Bar: inside the bar (and its block), at the bar's size.
+                let u = self.bar_size();
+                let h = self.compact_pill_h(u).round();
+                ((w * u).min(self.bar_island_room), h, h * 0.5)
+            } else {
+                let h = if self.show_vol_hud() { 46.0 } else { 44.0 };
+                ((w * scale).min(CANVAS_W - 16.0), (h * scale).min(CANVAS_H - 16.0), h * 0.5 * scale)
+            }
         } else if self.show_notif_banner() {
             (
                 (376.0 * scale).min(CANVAS_W - 16.0),
@@ -1857,7 +1886,7 @@ impl UiState {
                 .min(CANVAS_W - 24.0)
             };
             (
-                self.lyric_pill_measured_w.clamp(150.0 * scale, cap_w),
+                self.lyric_pill_measured_w.max(150.0 * scale).min(cap_w),
                 h.min(CANVAS_H - 20.0),
                 r,
             )
@@ -1865,7 +1894,7 @@ impl UiState {
             // idle_measured_w already includes exact `scale`!
             let h = self.compact_pill_h(self.pill_scale()).round();
             let max_w = if self.bar_mode { self.bar_island_room.min(420.0) } else { 420.0 };
-            (self.idle_measured_w.clamp(92.0, max_w), h, h * 0.5)
+            (self.idle_measured_w.max(92.0).min(max_w), h, h * 0.5)
         }
     }
 
@@ -2105,7 +2134,7 @@ impl UiState {
             // Top Bar notification chip / calendar popup morphs run at the full spring rate.
             auto_spring_us
         } else if self.idle_title_scrolling() {
-            16_666 // 60Hz Top Bar "title · artist" marquee
+            33_333 // 30Hz Top Bar "title · artist" marquee
         } else if self.show_now_playing() && self.has_expanded_lyrics() && self.lyric_anim < 0.999
         {
             lyric_trans_us
@@ -2826,7 +2855,7 @@ impl UiState {
                     self.save_reminders();
                 }
                 WidgetAction::BarPopToggle(k) => {
-                    let click_closes = k == BarPop::Tray || !self.config.hover_to_open;
+                    let click_closes = !self.hover_opens(k.key());
                     if click_closes && self.pop_open && self.bar_pop == Some(k) {
                         self.close_bar_pop();
                     } else {
@@ -3118,6 +3147,16 @@ impl UiState {
                 WidgetAction::Look(act) => effects.extend(self.look_action(act)),
                 WidgetAction::SetBarStyle(id) => {
                     self.config.bar_style = id.to_string();
+                    effects.push(UiEffect::SaveConfig);
+                }
+                WidgetAction::ToggleClickOpen(key) => {
+                    let list = &mut self.config.click_pills;
+                    match list.iter().position(|p| p == key) {
+                        Some(i) => {
+                            list.remove(i);
+                        }
+                        None => list.push(key.to_string()),
+                    }
                     effects.push(UiEffect::SaveConfig);
                 }
                 WidgetAction::BarOrderDrag(pill) => {
@@ -4262,6 +4301,11 @@ impl UiState {
         if !self.expanded && !self.is_spring_moving() {
             self.bar_island_left = Some(cx);
         }
+        let pill_h = self.compact_pill_h(self.pill_scale());
+        self.island_out = self.bar_mode
+            && self.config.bar_style != "one"
+            && self.bar_groups_shown()[1].contains(&P_MUSIC)
+            && (self.expanded || self.show_studio() || ch > pill_h + 0.5);
         let blocks_area = self.render_bar_blocks(r, &family, fscale, accent);
         let (ambient_art, ambient_opacity) =
             if self.config.ambient_glow && self.media.has_session && !self.show_studio() {
@@ -4278,10 +4322,12 @@ impl UiState {
         };
         // Top Bar mode: the collapsed pill IS the bar (no second glass shell); the Island's own
         // glass fades in only as it grows out of the bar (expand / banners / Studio).
-        let emerge = if self.bar_mode {
+        let emerge = if self.island_out {
+            // The middle block itself grows into what opens: no second glass over it.
+            0.0
+        } else if self.bar_mode {
             // Fully gone before the spring's slow tail (last 8 DIP), so the old pill frame never
             // lingers inside the bar while the popup settles back.
-            let pill_h = self.compact_pill_h(self.pill_scale());
             let x = ((ch - pill_h - 8.0) / 28.0).clamp(0.0, 1.0);
             x * x * (3.0 - 2.0 * x)
         } else {
@@ -5787,18 +5833,21 @@ impl UiState {
             Some(bar) => bar.y + bar.h * 0.5 - ch * 0.5,
             None => cy,
         };
+        // Top Bar: at the bar's size.
+        let s = self.hud_scale();
+        let fscale = fscale * s;
         let mid_y = cy + ch * 0.5;
         let btn = RectF {
-            x: cx + 12.0,
-            y: mid_y - 14.0,
-            w: 28.0,
-            h: 28.0,
+            x: cx + 12.0 * s,
+            y: mid_y - 14.0 * s,
+            w: 28.0 * s,
+            h: 28.0 * s,
         };
         let hovered = btn.contains(self.mouse_x, self.mouse_y);
-        r.draw_glass_circle_btn(btn.x + 14.0, mid_y, 14.0, hovered, false, false, accent);
+        r.draw_glass_circle_btn(btn.x + 14.0 * s, mid_y, 14.0 * s, hovered, false, false, accent);
         draw_volume_icon(
             r,
-            btn.x + 14.0,
+            btn.x + 14.0 * s,
             mid_y,
             self.volume.muted || self.volume.level == 0,
             Rgba::new(1.0, 1.0, 1.0, 0.96),
@@ -5808,13 +5857,13 @@ impl UiState {
             action: WidgetAction::ToggleMute,
         });
 
-        let track_x = cx + 52.0;
-        let track_w = (cw - 110.0).max(40.0);
+        let track_x = cx + 52.0 * s;
+        let track_w = (cw - 110.0 * s).max(40.0);
         let track_rect = RectF {
             x: track_x,
-            y: mid_y - 10.0,
+            y: mid_y - 10.0 * s,
             w: track_w,
-            h: 20.0,
+            h: 20.0 * s,
         };
         let pct = if self.volume.muted {
             0.0
@@ -5839,9 +5888,9 @@ impl UiState {
         };
         r.draw_text(
             &lbl,
-            cx + cw - 62.0,
+            cx + cw - 62.0 * s,
             cy,
-            50.0,
+            50.0 * s,
             ch,
             family,
             12.0 * fscale,
@@ -5875,37 +5924,40 @@ impl UiState {
             Some(bar) => bar.y + bar.h * 0.5 - ch * 0.5,
             None => cy,
         };
+        // Top Bar: at the bar's size.
+        let s = self.hud_scale();
+        let fscale = fscale * s;
         let mid_y = cy + ch * 0.5;
-        let icon_x = cx + 22.0;
+        let icon_x = cx + 22.0 * s;
 
         match kind {
             SystemHudKind::Brightness(pct) => {
                 // Crisp sun icon + sleek brightness bar + %
                 let sun_col = Rgba::u8(250, 204, 21, 0.98);
-                r.fill_circle(icon_x, mid_y, 4.2, sun_col);
+                r.fill_circle(icon_x, mid_y, 4.2 * s, sun_col);
                 for i in 0..8 {
                     let ang = i as f32 * std::f32::consts::FRAC_PI_4;
                     r.draw_line(
-                        icon_x + ang.cos() * 6.0,
-                        mid_y + ang.sin() * 6.0,
-                        icon_x + ang.cos() * 8.2,
-                        mid_y + ang.sin() * 8.2,
-                        1.4,
+                        icon_x + ang.cos() * 6.0 * s,
+                        mid_y + ang.sin() * 6.0 * s,
+                        icon_x + ang.cos() * 8.2 * s,
+                        mid_y + ang.sin() * 8.2 * s,
+                        1.4 * s,
                         sun_col,
                     );
                 }
                 let track = RectF {
-                    x: cx + 44.0,
-                    y: mid_y - 10.0,
-                    w: (cw - 102.0).max(40.0),
-                    h: 20.0,
+                    x: cx + 44.0 * s,
+                    y: mid_y - 10.0 * s,
+                    w: (cw - 102.0 * s).max(40.0),
+                    h: 20.0 * s,
                 };
                 draw_slider(r, track, (*pct as f32 / 100.0).clamp(0.0, 1.0), sun_col);
                 r.draw_text(
                     &format!("{pct}%"),
-                    cx + cw - 54.0,
+                    cx + cw - 54.0 * s,
                     cy,
-                    42.0,
+                    42.0 * s,
                     ch,
                     family,
                     12.0 * fscale,
@@ -5926,33 +5978,19 @@ impl UiState {
                 let title_size = 12.5 * fscale;
                 let title_w = r.measure_text_width(title, family, title_size, 600).ceil();
                 // Key icon + title + ON/OFF badge laid out as one group, centred in the capsule.
-                let badge_w = 40.0;
-                let group_w = 20.0 + 10.0 + title_w + 14.0 + badge_w;
-                let gx = cx + ((cw - group_w) * 0.5).max(12.0);
-                let icon_x = gx + 10.0;
-                r.fill_rounded_rect(
-                    icon_x - 10.0,
-                    mid_y - 9.0,
-                    20.0,
-                    18.0,
-                    5.0,
-                    col.with_alpha(if *on { 0.25 } else { 0.12 }),
-                );
-                r.draw_rounded_rect(
-                    icon_x - 10.0,
-                    mid_y - 9.0,
-                    20.0,
-                    18.0,
-                    5.0,
-                    1.2,
-                    col.with_alpha(0.85),
-                );
+                let badge_w = 40.0 * s;
+                let group_w = (20.0 + 10.0 + 14.0) * s + title_w + badge_w;
+                let gx = cx + ((cw - group_w) * 0.5).max(12.0 * s);
+                let icon_x = gx + 10.0 * s;
+                let key = (icon_x - 10.0 * s, mid_y - 9.0 * s, 20.0 * s, 18.0 * s);
+                r.fill_rounded_rect(key.0, key.1, key.2, key.3, 5.0 * s, col.with_alpha(if *on { 0.25 } else { 0.12 }));
+                r.draw_rounded_rect(key.0, key.1, key.2, key.3, 5.0 * s, 1.2, col.with_alpha(0.85));
                 r.draw_text(
                     if is_caps { "A" } else { "1" },
-                    icon_x - 10.0,
-                    mid_y - 9.0,
-                    20.0,
-                    18.0,
+                    key.0,
+                    key.1,
+                    key.2,
+                    key.3,
                     family,
                     10.5 * fscale,
                     700,
@@ -5962,7 +6000,7 @@ impl UiState {
                 );
                 r.draw_text(
                     title,
-                    gx + 30.0,
+                    gx + 30.0 * s,
                     cy,
                     title_w + 2.0,
                     ch,
@@ -5974,21 +6012,21 @@ impl UiState {
                     crisp,
                 );
                 let state_txt = if *on { "ON" } else { "OFF" };
-                let badge_x = gx + 44.0 + title_w;
+                let badge_x = gx + 44.0 * s + title_w;
                 r.fill_rounded_rect(
                     badge_x,
-                    mid_y - 10.0,
+                    mid_y - 10.0 * s,
                     badge_w,
-                    20.0,
-                    10.0,
+                    20.0 * s,
+                    10.0 * s,
                     col.with_alpha(if *on { 0.28 } else { 0.12 }),
                 );
                 r.draw_text(
                     state_txt,
                     badge_x,
-                    mid_y - 10.0,
+                    mid_y - 10.0 * s,
                     badge_w,
-                    20.0,
+                    20.0 * s,
                     family,
                     10.5 * fscale,
                     700,
@@ -6004,13 +6042,13 @@ impl UiState {
                 } else {
                     Rgba::u8(248, 113, 113, 0.95)
                 };
-                r.fill_circle(icon_x, mid_y, 7.5, col.with_alpha(0.22));
-                r.fill_circle(icon_x, mid_y, 3.6, col);
+                r.fill_circle(icon_x, mid_y, 7.5 * s, col.with_alpha(0.22));
+                r.fill_circle(icon_x, mid_y, 3.6 * s, col);
                 r.draw_text(
                     name,
-                    cx + 38.0,
+                    cx + 38.0 * s,
                     cy,
-                    (cw - 54.0).max(80.0),
+                    (cw - 54.0 * s).max(80.0),
                     ch,
                     family,
                     12.0 * fscale,
@@ -6022,13 +6060,13 @@ impl UiState {
             }
             SystemHudKind::FocusComplete => {
                 let col = Rgba::u8(52, 211, 153, 0.98);
-                r.fill_circle(icon_x, mid_y, 8.5, col.with_alpha(0.24));
+                r.fill_circle(icon_x, mid_y, 8.5 * s, col.with_alpha(0.24));
                 draw_check_icon(r, icon_x, mid_y, col);
                 r.draw_text(
                     tr.focus_done,
-                    cx + 38.0,
+                    cx + 38.0 * s,
                     cy,
-                    (cw - 52.0).max(80.0),
+                    (cw - 52.0 * s).max(80.0),
                     ch,
                     family,
                     12.2 * fscale,
@@ -6511,8 +6549,22 @@ impl UiState {
             [
                 any_left.then(|| block(outer_l, left_end + inset, against, false)),
                 (music_side == 1).then(|| {
-                    let w = self.bar_music_w(room);
-                    block(cx - w * 0.5, cx + w * 0.5, false, false)
+                    // A volume / system HUD in it: as wide as the HUD.
+                    let hud = self.show_vol_hud() || self.show_system_hud();
+                    let w = if hud { self.target_size().0 } else { self.bar_music_w(room) };
+                    let b = block(cx - w * 0.5, cx + w * 0.5, false, false);
+                    if !self.island_out {
+                        return b;
+                    }
+                    // Opening, open or closing: the block takes in the Island, its corners
+                    // turning into the Island's as it grows out of the bar.
+                    let cap = self.capsule_rect;
+                    let pill_h = self.compact_pill_h(self.pill_scale());
+                    let t = ((cap.h - pill_h) / 28.0).clamp(0.0, 1.0);
+                    let t = t * t * (3.0 - 2.0 * t);
+                    let (x0, x1) = (b.x.min(cap.x), (b.x + b.w).max(cap.x + cap.w));
+                    let (y0, y1) = (b.y.min(cap.y), (b.y + b.h).max(cap.y + cap.h));
+                    BarBlock { x: x0, y: y0, w: x1 - x0, h: y1 - y0, r: b.r + (self.cur_r - b.r) * t, ..b }
                 }),
                 any_right.then(|| block(right_start - inset, outer_r, false, against)),
             ]
@@ -6525,8 +6577,10 @@ impl UiState {
         let k = 1.0 - (-dt * BAR_BLOCK_SPRING).exp();
         let mut cur = self.bar_block_cur;
         let mut sliding = false;
-        for (c, w) in cur.iter_mut().zip(want) {
+        for (i, (c, w)) in cur.iter_mut().zip(want).enumerate() {
             *c = match (*c, w) {
+                // The middle block follows the Island as it opens, frame by frame.
+                _ if i == 1 && self.island_out => w,
                 (Some(old), Some(w)) if old.y == w.y && old.r == w.r => {
                     let step = |a: f32, b: f32| if (b - a).abs() < 0.3 { b } else { a + (b - a) * k };
                     let (x0, x1) = (step(old.x, w.x), step(old.x + old.w, w.x + w.w));
@@ -6537,11 +6591,23 @@ impl UiState {
             };
         }
         if cur != self.bar_block_cur {
+            // The middle block grown into the Island reaches below the strip: its old and new
+            // shape, shadow included, are redrawn too.
+            let mid_area = [self.bar_block_cur[1], cur[1]]
+                .into_iter()
+                .flatten()
+                .filter(|m| m.y + m.h > bar.y + bar.h + 0.5)
+                .map(|m| {
+                    let (x, y, w, h) = m.rounded();
+                    RectF { x: x - 12.0, y, w: w + 24.0, h: h + 20.0 }
+                })
+                .reduce(union_rectf);
             self.bar_block_cur = cur;
             let blocks: Vec<BarBlock> = cur.into_iter().flatten().collect();
             r.set_bar_blocks(&blocks);
             // Drawn in the next frame, over the whole strip of the bar.
             let strip = RectF { x: screen.x, y: screen.y, w: screen.w, h: bar.y + bar.h - screen.y };
+            let strip = mid_area.map_or(strip, |m| union_rectf(strip, m));
             self.bar_blocks_area = Some(self.bar_blocks_area.map_or(strip, |a| union_rectf(a, strip)));
             self.bar_blocks_frames = 3;
             self.draw_again = true;
@@ -6681,9 +6747,10 @@ impl UiState {
             .reduce(union_rectf);
         // Popups that open on hover leave the click for the pill's own action; without hover the
         // click opens them.
-        let hover_opens = self.config.hover_to_open;
+        let hover_opens = BarPop::ALL.map(|k| self.hover_opens(k.key()));
+        let date_hover = self.hover_opens("date");
         let pill_action = |k: BarPop, click: WidgetAction| {
-            if hover_opens {
+            if hover_opens[k.idx()] {
                 click
             } else {
                 WidgetAction::BarPopToggle(k)
@@ -6704,7 +6771,7 @@ impl UiState {
         self.bar_pills = [bin_rect, kbd_rect, bt_rect, wifi_rect, self.bar_sys_rect, self.bar_tray_rect, dots_rect];
         let hits = [
             (bin_rect, pill_action(BarPop::Trash, WidgetAction::OpenRecycleBin)),
-            (self.bar_date_rect.filter(|_| !hover_opens), WidgetAction::CalToggle),
+            (self.bar_date_rect.filter(|_| !date_hover), WidgetAction::CalToggle),
             (kbd_rect, pill_action(BarPop::Kbd, WidgetAction::KbdNext)),
             (wifi_rect, WidgetAction::BarPopToggle(BarPop::Wifi)),
             (bt_rect, WidgetAction::BarPopToggle(BarPop::Bluetooth)),
@@ -7033,8 +7100,12 @@ impl UiState {
         effects
     }
 
-    /// Right click (Island DIPs): the Wi-Fi network menu.
+    /// Right click (Island DIPs): Task Manager on the RAM / CPU / GPU pills, the Wi-Fi network
+    /// menu.
     pub fn on_right_click(&mut self, x: f32, y: f32) -> Vec<UiEffect> {
+        if self.bar_mode && self.bar_sys_rects.iter().flatten().any(|&r| self.bar_reach(r).contains(x, y)) {
+            return vec![UiEffect::OpenFilePath("taskmgr.exe".to_string())];
+        }
         let hit = self
             .widgets
             .iter()
@@ -7888,15 +7959,14 @@ impl UiState {
         }
         let menu_up = self.tray_menu_at.is_some() && self.bar_pop == Some(BarPop::Tray);
         match pill_at {
-            // The tray opens on a click only. Passing over a neighbour pill on the way to the
+            // Those set to open on a click don't. Passing over a neighbour pill on the way to the
             // open popup doesn't switch to it.
             Some(k)
-                if self.config.hover_to_open
+                if self.hover_opens(k.key())
                     && !on_own_pill
                     && !typing
                     && !aiming
-                    && !self.cal_aiming
-                    && k != BarPop::Tray =>
+                    && !self.cal_aiming =>
             {
                 if self.pop_pending.map(|p| p.0) != Some(k) {
                     let delay = self.config.hover_open_delay_ms as u64;
@@ -12649,7 +12719,7 @@ fn score_wrap_lyric_dp_with_space(
     let full_w = r.measure_text_width(trimmed, family, size, weight).ceil();
     if full_w <= max_col_w + 1.0 {
         let fit_sz = if full_w > max_fit_w - 2.0 {
-            (size * ((max_fit_w - 2.0) / full_w)).clamp(9.0, size)
+            (size * ((max_fit_w - 2.0) / full_w)).max(9.0).min(size)
         } else {
             size
         };
@@ -12669,7 +12739,7 @@ fn score_wrap_lyric_dp_with_space(
     let m = words.len();
     if m <= 1 {
         let fit_sz = if full_w > max_fit_w - 2.0 {
-            (size * ((max_fit_w - 2.0) / full_w)).clamp(9.0, size)
+            (size * ((max_fit_w - 2.0) / full_w)).max(9.0).min(size)
         } else {
             size
         };
@@ -12790,7 +12860,7 @@ fn score_wrap_lyric_dp_with_space(
     }
 
     let fit_sz = if widest > max_fit_w - 2.0 && widest > 1.0 {
-        (size * ((max_fit_w - 2.0) / widest)).clamp(9.0, size)
+        (size * ((max_fit_w - 2.0) / widest)).max(9.0).min(size)
     } else {
         size
     };
@@ -13003,7 +13073,7 @@ fn wrap_lyric_to_block(
         widths.push(pw);
     }
     let fit_sz = if widest > max_fit - 2.0 && widest > 1.0 {
-        (size * ((max_fit - 2.0) / widest)).clamp(9.0, size)
+        (size * ((max_fit - 2.0) / widest)).max(9.0).min(size)
     } else {
         size
     };

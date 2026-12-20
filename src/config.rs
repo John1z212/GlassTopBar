@@ -61,6 +61,9 @@ pub struct AppConfig {
     pub scale: f32,                 // 0.85..1.25
     pub hover_to_open: bool,        // auto-expand on hover
     pub hover_open_delay_ms: u32,   // 0..1000
+    /// Top Bar pills whose popup opens on a click, not when hovered ("tray", "bluetooth",
+    /// "wifi", "date", "keyboard", "bin", "sysmon", "privacy").
+    pub click_pills: Vec<String>,
     pub instant_collapse: bool,     // collapse immediately when cursor leaves border
     pub auto_collapse_ms: u32,      // 0..12000 (used when instant_collapse is false)
     pub clock_24h: bool,
@@ -233,6 +236,7 @@ impl Default for AppConfig {
             scale: 1.0,
             hover_to_open: true,
             hover_open_delay_ms: 90,
+            click_pills: Vec::new(),
             instant_collapse: true,
             auto_collapse_ms: DEFAULT_COLLAPSE_MS,
             clock_24h: true,
@@ -383,19 +387,25 @@ const DEFAULT_COLLAPSE_MS: u32 = 800;
 pub fn load_config() -> AppConfig {
     let path = config_file_path();
     // Guard against oversized/corrupted config files (max 256 KB)
-    if let Ok(meta) = fs::metadata(path) {
-        if meta.len() <= 262_144 {
-            if let Ok(content) = fs::read_to_string(path) {
-                if let Ok(mut parsed) = serde_json::from_str::<AppConfig>(&content) {
-                    // Never touched (the delay shows only with instant collapse off): the old
-                    // default looked the same as instant.
-                    if parsed.instant_collapse && parsed.auto_collapse_ms == 120 {
-                        parsed.auto_collapse_ms = DEFAULT_COLLAPSE_MS;
-                    }
-                    return parsed;
-                }
-            }
+    let content = fs::metadata(path)
+        .ok()
+        .filter(|m| m.len() <= 262_144)
+        .and_then(|_| fs::read_to_string(path).ok());
+    if let Some((mut parsed, whole)) = content.as_deref().and_then(read_config) {
+        // Never touched (the delay shows only with instant collapse off): the old
+        // default looked the same as instant.
+        if parsed.instant_collapse && parsed.auto_collapse_ms == 120 {
+            parsed.auto_collapse_ms = DEFAULT_COLLAPSE_MS;
         }
+        // From an older version (or partly unreadable): saved again in this version's form,
+        // with a copy of the file it replaces when some of it was lost.
+        if !whole {
+            let _ = keep_broken_copy(path);
+        }
+        if serde_json::to_string_pretty(&parsed).ok() != content {
+            let _ = save_config(&parsed);
+        }
+        return parsed;
     }
     // The file exists but can't be used: keep a copy before it is replaced by the defaults,
     // so the user's settings can still be recovered by hand.
@@ -403,6 +413,31 @@ pub fn load_config() -> AppConfig {
     let default = AppConfig::default();
     let _ = save_config(&default);
     default
+}
+
+/// The settings in `content`, and whether all of it was read. One an older (or newer) version
+/// stored differently is left at its default; every other is kept.
+fn read_config(content: &str) -> Option<(AppConfig, bool)> {
+    use serde_json::Value;
+    if let Ok(cfg) = serde_json::from_str::<AppConfig>(content) {
+        return Some((cfg, true));
+    }
+    let Value::Object(file) = serde_json::from_str(content).ok()? else {
+        return None;
+    };
+    let Value::Object(mut kept) = serde_json::to_value(AppConfig::default()).ok()? else {
+        return None;
+    };
+    for (key, value) in file {
+        let before = kept.insert(key.clone(), value);
+        if serde_json::from_value::<AppConfig>(Value::Object(kept.clone())).is_err() {
+            match before {
+                Some(v) => kept.insert(key, v),
+                None => kept.remove(&key),
+            };
+        }
+    }
+    Some((serde_json::from_value(Value::Object(kept)).ok()?, false))
 }
 
 /// Copies an unreadable config file next to it as `config.json.broken-<unix-seconds>`.
@@ -446,6 +481,20 @@ pub fn save_config(cfg: &AppConfig) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_older_config_keeps_its_settings() {
+        // No click_pills yet (older version), the bar size stored as text, a setting gone since.
+        let old = r#"{"language":"vi","barStyle":"soft","barSize":"big","goneSetting":1}"#;
+        let (c, whole) = read_config(old).unwrap();
+        assert!(!whole);
+        assert_eq!((c.language.as_str(), c.bar_style.as_str()), ("vi", "soft"));
+        assert_eq!(c.bar_size, AppConfig::default().bar_size);
+        assert!(c.click_pills.is_empty());
+        let (c, whole) = read_config(r#"{"language":"vi","goneSetting":1}"#).unwrap();
+        assert!(whole && c.language == "vi" && c.click_pills.is_empty());
+        assert!(read_config("not json").is_none());
+    }
 
     #[test]
     fn bar_pills_keep_the_users_order() {

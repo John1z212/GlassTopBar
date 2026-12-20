@@ -724,11 +724,14 @@ impl UiState {
                 .map(|(&id, s)| (s.as_str(), fmt == id, WidgetAction::SetDateFormat(id)))
                 .collect();
             pills.push((shown(on), on, toggle(|c| &mut c.show_date)));
-            y = self.row_pills(r, c, y, tr.date_title, tr.date_sub, &pills);
+            y = self.row_pills_open(r, c, y, tr.date_title, tr.date_sub, &pills, Some("date"));
         }
 
+        // Top Bar: how each pill's popup opens, beside its switch.
+        let open = |key: &'static str| bar.then_some(key);
         let on = self.config.show_sys_stats;
-        y = self.row_toggle(r, c, y, tr.sys_stats_title, tr.sys_stats_sub, on, toggle(|c| &mut c.show_sys_stats));
+        let act = toggle(|c| &mut c.show_sys_stats);
+        y = self.row_toggle_open(r, c, y, tr.sys_stats_title, tr.sys_stats_sub, on, act, open("sysmon"));
         if bar {
             let on = self.config.show_active_window;
             let act = toggle(|c| &mut c.show_active_window);
@@ -738,19 +741,24 @@ impl UiState {
         y = self.row_toggle(r, c, y, tr.battery_title, tr.battery_sub, on, toggle(|c| &mut c.show_battery));
         if bar {
             let on = self.config.show_wifi;
-            y = self.row_toggle(r, c, y, tr.wifi_title, tr.wifi_sub, on, toggle(|c| &mut c.show_wifi));
+            let act = toggle(|c| &mut c.show_wifi);
+            y = self.row_toggle_open(r, c, y, tr.wifi_title, tr.wifi_sub, on, act, Some("wifi"));
             let on = self.config.show_bluetooth;
-            y = self.row_toggle(r, c, y, tr.bt_title, tr.bt_sub, on, toggle(|c| &mut c.show_bluetooth));
+            let act = toggle(|c| &mut c.show_bluetooth);
+            y = self.row_toggle_open(r, c, y, tr.bt_title, tr.bt_sub, on, act, Some("bluetooth"));
             let on = self.config.show_kbd_lang;
-            y = self.row_toggle(r, c, y, tr.kbd_title, tr.kbd_sub, on, toggle(|c| &mut c.show_kbd_lang));
+            let act = toggle(|c| &mut c.show_kbd_lang);
+            y = self.row_toggle_open(r, c, y, tr.kbd_title, tr.kbd_sub, on, act, Some("keyboard"));
             let on = self.config.show_recycle_bin;
-            y = self.row_toggle(r, c, y, tr.bin_title, tr.bin_sub, on, toggle(|c| &mut c.show_recycle_bin));
+            let act = toggle(|c| &mut c.show_recycle_bin);
+            y = self.row_toggle_open(r, c, y, tr.bin_title, tr.bin_sub, on, act, Some("bin"));
             let on = self.config.show_tray;
-            y = self.row_toggle(r, c, y, tr.tray_title, tr.tray_sub, on, toggle(|c| &mut c.show_tray));
+            let act = toggle(|c| &mut c.show_tray);
+            y = self.row_toggle_open(r, c, y, tr.tray_title, tr.tray_sub, on, act, Some("tray"));
         }
         let on = self.config.show_privacy_dots;
         let act = toggle(|c| &mut c.show_privacy_dots);
-        self.row_toggle(r, c, y, tr.privacy_dots_title, tr.privacy_dots_sub, on, act)
+        self.row_toggle_open(r, c, y, tr.privacy_dots_title, tr.privacy_dots_sub, on, act, open("privacy"))
     }
 
     fn tab_music(&mut self, r: &mut NativeRenderer, c: &Rows, mut y: f32, lang: Lang) -> f32 {
@@ -975,6 +983,30 @@ impl UiState {
         self.widgets.push(HitItem { rect, action });
     }
 
+    /// "Hover" / "Click": how pill `key`'s popup opens, ending at `right`. Dim (every popup opens
+    /// on a click) while hovering opens nothing. Returns the room it takes.
+    fn open_btn(&mut self, r: &mut NativeRenderer, c: &Rows, right: f32, y: f32, key: &'static str) -> f32 {
+        let tr = i18n::tr(Lang::from_code(&self.config.language));
+        let size = 11.0 * c.fscale;
+        let w = [tr.open_hover, tr.open_click]
+            .map(|t| r.measure_text_width(t, c.family, size, 600))
+            .into_iter()
+            .fold(0.0f32, f32::max)
+            .ceil()
+            + 20.0;
+        let rect = RectF { x: right - w, y: y + 12.0, w, h: 24.0 };
+        let enabled = self.config.hover_to_open;
+        let label = if self.hover_opens(key) { tr.open_hover } else { tr.open_click };
+        let hov = enabled && rect.contains(self.mouse_x, self.mouse_y);
+        let a = if enabled { 1.0 } else { 0.4 };
+        r.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, 12.0, white(if hov { 0.18 } else { 0.10 } * a));
+        r.draw_text(label, rect.x, rect.y, rect.w, rect.h, c.family, size, 600, white(0.82 * a), TextAlign::Center, c.crisp);
+        if enabled {
+            self.widgets.push(HitItem { rect, action: WidgetAction::ToggleClickOpen(key) });
+        }
+        w + 8.0
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn row_pills(
         &mut self,
@@ -985,13 +1017,29 @@ impl UiState {
         sub: &str,
         pills: &[(&str, bool, WidgetAction)],
     ) -> f32 {
+        self.row_pills_open(r, c, y, title, sub, pills, None)
+    }
+
+    /// Choice buttons, and left of them the button choosing how pill `open`'s popup opens.
+    #[allow(clippy::too_many_arguments)]
+    fn row_pills_open(
+        &mut self,
+        r: &mut NativeRenderer,
+        c: &Rows,
+        y: f32,
+        title: &str,
+        sub: &str,
+        pills: &[(&str, bool, WidgetAction)],
+        open: Option<&'static str>,
+    ) -> f32 {
         if !c.hidden(y, ROW_H) {
             let widths: Vec<f32> = pills
                 .iter()
                 .map(|p| (r.measure_text_width(p.0, c.family, 11.0 * c.fscale, 600) + 18.0).max(34.0))
                 .collect();
             let total = widths.iter().sum::<f32>() + pills.len().saturating_sub(1) as f32 * 5.0;
-            self.row_card(r, c, y, ROW_H, title, sub, c.w - total - 30.0);
+            let btn_w = open.map_or(0.0, |key| self.open_btn(r, c, c.x + c.w - 18.0 - total, y, key));
+            self.row_card(r, c, y, ROW_H, title, sub, c.w - total - 30.0 - btn_w);
             let mut x = c.x + c.w - 10.0 - total;
             for ((label, active, action), w) in pills.iter().zip(widths) {
                 let rect = RectF { x, y: y + 12.0, w, h: 24.0 };
@@ -1455,8 +1503,25 @@ impl UiState {
         on: bool,
         action: WidgetAction,
     ) -> f32 {
+        self.row_toggle_open(r, c, y, title, sub, on, action, None)
+    }
+
+    /// A switch, and left of it the button choosing how pill `open`'s popup opens (Top Bar).
+    #[allow(clippy::too_many_arguments)]
+    fn row_toggle_open(
+        &mut self,
+        r: &mut NativeRenderer,
+        c: &Rows,
+        y: f32,
+        title: &str,
+        sub: &str,
+        on: bool,
+        action: WidgetAction,
+        open: Option<&'static str>,
+    ) -> f32 {
         if !c.hidden(y, ROW_H) {
-            self.row_card(r, c, y, ROW_H, title, sub, c.w - 74.0);
+            let btn_w = open.map_or(0.0, |key| self.open_btn(r, c, c.x + c.w - 58.0, y, key));
+            self.row_card(r, c, y, ROW_H, title, sub, c.w - 74.0 - btn_w);
             let sw = RectF { x: c.x + c.w - 50.0, y: y + 13.0, w: 38.0, h: 22.0 };
             r.fill_rounded_rect(sw.x, sw.y, sw.w, sw.h, 11.0, if on { c.accent } else { white(0.22) });
             // A white accent would hide a white knob.
