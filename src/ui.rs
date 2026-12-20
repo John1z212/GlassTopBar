@@ -7476,7 +7476,6 @@ impl UiState {
         if lines.is_empty() {
             quiet(r, view.y);
         }
-        let in_view = view.contains(mx, my);
         for line in &lines {
             let ry = view.y + line.y - self.rem_scroll;
             if ry + REM_ROW_H < view.y {
@@ -7513,9 +7512,11 @@ impl UiState {
                 }
                 RemWhat::Item(i) => i,
             };
-            let rm = &self.reminders[i];
             let row = RectF { x: x + pad - 6.0, y: ry, w: w - pad * 2.0 + 12.0, h: REM_ROW_H - 4.0 };
-            let hov = in_view && row.contains(mx, my);
+            // Its part in view: moving onto it or off it redraws the highlight.
+            let (y0, y1) = (row.y.max(view.y), (row.y + row.h).min(view.y + view.h));
+            let hov = y1 > y0 && self.hover_at(RectF { y: y0, h: y1 - y0, ..row });
+            let rm = &self.reminders[i];
             if hov {
                 r.fill_rounded_rect(row.x, row.y, row.w, row.h, 10.0, white(0.08));
             }

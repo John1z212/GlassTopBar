@@ -4,6 +4,12 @@ GlassTopBar is a modified version of [Rustamic (Dynamic Rust)](https://github.co
 
 The original commits are still in the history of this repository, so `git diff 86d4586` shows every line that changed.
 
+## 1.3.1, 20 December 2026
+
+Fixed:
+
+- A reminder in the calendar lights up, with its delete button, as soon as the pointer is on it. Before, it often stayed unlit.
+
 ## 1.3.0, 20 December 2026
 
 New:
