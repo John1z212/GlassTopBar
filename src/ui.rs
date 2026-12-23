@@ -1,4 +1,4 @@
-use crate::audio::{AudioDevice, VolumeState};
+use crate::audio::{AudioDevice, AudioRead, VolumeState};
 use crate::config::AppConfig;
 use crate::i18n::{self, Lang};
 use crate::lyrics::{LyricStatus, TrackLyrics};
@@ -101,6 +101,23 @@ impl BarBlock {
         let rr = if self.edge_r { self.r } else { 0.0 };
         let t = if self.edge_top { self.r } else { 0.0 };
         (self.x - l, self.y - t, self.w + l + rr, self.h + t)
+    }
+
+    /// The middle block taking in the Island as it opens out of the bar and closes: its corners
+    /// turn into the Island's (`cap`, radius `cap_r`) as that grows past its pill's height.
+    fn grown_over(&self, cap: RectF, cap_r: f32, pill_h: f32) -> Self {
+        let t = ((cap.h - pill_h) / 28.0).clamp(0.0, 1.0);
+        let t = t * t * (3.0 - 2.0 * t);
+        let (x0, x1) = (self.x.min(cap.x), (self.x + self.w).max(cap.x + cap.w));
+        let (y0, y1) = (self.y.min(cap.y), (self.y + self.h).max(cap.y + cap.h));
+        Self { x: x0, y: y0, w: x1 - x0, h: y1 - y0, r: self.r + (cap_r - self.r) * t, ..*self }
+    }
+
+    /// The part of this block that `other`, its shape in another frame, covers too.
+    pub fn inside_both(&self, other: &Self) -> Self {
+        let (x0, x1) = (self.x.max(other.x), (self.x + self.w).min(other.x + other.w));
+        let (y0, y1) = (self.y.max(other.y), (self.y + self.h).min(other.y + other.h));
+        Self { x: x0, y: y0, w: (x1 - x0).max(0.0), h: (y1 - y0).max(0.0), r: self.r.max(other.r), ..*self }
     }
 }
 
@@ -399,7 +416,8 @@ pub enum UiEffect {
     SetVolume(u32),
     AdjustVolume(i32),
     ToggleMute,
-    RefreshAudioDevices,
+    /// Re-read the sound devices and the default microphone volume.
+    RefreshAudio,
     SetAudioOutputDevice(String),
     SetAudioInputDevice(String),
     #[allow(dead_code)]
@@ -413,8 +431,6 @@ pub enum UiEffect {
     /// Trim RAM button: always a full trim, even with music playing.
     TrimRamNow,
     ResetConfig,
-    /// Re-read the default microphone volume.
-    RefreshMic,
     SetMicVolume(u32),
     ToggleMicMute,
     /// Lock the PC (Top Bar mode lock button).
@@ -552,6 +568,8 @@ pub struct UiState {
     pub audio_picker_open: bool,
     /// Media popup was open last tick (the audio output list opens with it by default).
     media_popup_was_open: bool,
+    /// The media popup has its lyric box (see `sync_lyric_room`).
+    lyric_room: bool,
     pub picker_scroll_y: f32,
     pub picker_max_scroll: f32,
     pub studio_tab: StudioTab,
@@ -562,6 +580,10 @@ pub struct UiState {
     pub active_notif: Option<NotifBanner>,
     pub notif_until: Option<Instant>,
     pub idle_trim_at: Option<Instant>,
+    /// The window is shown (not hidden from the tray menu or by a full-screen app).
+    pub on_screen: bool,
+    /// Shown again and not drawn since.
+    shown_again: bool,
 
     // Animated spring values (logical px)
     pub cur_w: f32,
@@ -611,6 +633,8 @@ pub struct UiState {
     /// Top Bar split looks: the glass blocks as drawn (left group, middle, right group), and when
     /// the last sliding step was.
     bar_block_cur: [Option<BarBlock>; 3],
+    /// The middle block as it is without the Island grown out of it.
+    bar_middle: Option<BarBlock>,
     bar_block_at: Option<Instant>,
     /// The frame just drawn found something out that shows in the next one only.
     draw_again: bool,
@@ -870,6 +894,7 @@ impl UiState {
             settings_open: false,
             audio_picker_open: false,
             media_popup_was_open: false,
+            lyric_room: false,
             picker_scroll_y: 0.0,
             picker_max_scroll: 0.0,
             studio_tab: StudioTab::General,
@@ -880,6 +905,8 @@ impl UiState {
             active_notif: None,
             notif_until: None,
             idle_trim_at: None,
+            on_screen: true,
+            shown_again: false,
             cur_w: 170.0,
             cur_h: 38.0,
             cur_r: 19.0,
@@ -910,6 +937,7 @@ impl UiState {
             island_out: false,
             bar_island_cx: CANVAS_W * 0.5,
             bar_block_cur: [None; 3],
+            bar_middle: None,
             bar_block_at: None,
             draw_again: false,
             bar_fixed: (0, BarFixedW::default()),
@@ -1270,7 +1298,8 @@ impl UiState {
     }
 
     pub fn wants_live_spectrum(&self) -> bool {
-        self.media.has_session
+        self.on_screen
+            && self.media.has_session
             && self.media.is_playing
             && self.config.visualizer_style != "classic"
             && ((self.show_now_playing() && self.expanded_panel == ExpandedPanel::Media)
@@ -1655,6 +1684,40 @@ impl UiState {
             && !self.lyrics.lines.is_empty()
     }
 
+    /// The lyrics of the playing song are still being looked for.
+    fn lyrics_pending(&self) -> bool {
+        self.config.show_lyrics
+            && self.media.has_session
+            && !self.media.title.trim().is_empty()
+            && match self.lyrics.status {
+                LyricStatus::Idle => false,
+                LyricStatus::Loading => true,
+                // Still those of the song before
+                LyricStatus::Ready | LyricStatus::NotFound => !self.track_key_matches(),
+            }
+    }
+
+    /// Gives the media popup its lyric box, or takes it away. The box moves the buttons below it,
+    /// so an open popup keeps what it has while lyrics are looked for, and while the pointer is on
+    /// Previous / Play / Next or drags a slider: the next click must land on the same button.
+    fn sync_lyric_room(&mut self, media_open: bool) {
+        let want = self.has_expanded_lyrics();
+        if want == self.lyric_room {
+            return;
+        }
+        let on_button = self.widgets.iter().any(|w| {
+            matches!(
+                w.action,
+                WidgetAction::MediaPrev | WidgetAction::MediaToggle | WidgetAction::MediaNext
+            ) && w.rect.contains(self.mouse_x, self.mouse_y)
+        });
+        let in_use = on_button || self.active_slider.is_some();
+        if !(media_open && self.media_popup_was_open && (in_use || self.lyrics_pending())) {
+            self.lyric_room = want;
+            self.dirty |= media_open;
+        }
+    }
+
     pub fn on_lyrics_update(&mut self, lyrics: TrackLyrics) {
         if self.media.duration_secs <= 0.0 {
             if let Some(dur) = lyrics.duration_secs {
@@ -1683,7 +1746,7 @@ impl UiState {
 
     fn sync_active_lyric(&mut self, now: Instant, dt: f32) {
         let want_lyrics =
-            self.is_lyric_pill_active() || (self.show_now_playing() && self.has_expanded_lyrics());
+            self.is_lyric_pill_active() || (self.show_now_playing() && self.lyric_room);
         if !want_lyrics {
             return;
         }
@@ -1724,12 +1787,8 @@ impl UiState {
             let instant_1line = !self.expanded
                 && self.config.lyrics_idle_lines.clamp(1, 3) == 1
                 && self.config.lyrics_transition == "none";
-            self.lyric_anim =
-                if self.config.reduce_motion || instant_1line || self.lyric_prev_text.is_empty() {
-                    1.0
-                } else {
-                    0.0
-                };
+            let instant = self.config.reduce_motion || !self.on_screen || instant_1line;
+            self.lyric_anim = if instant || self.lyric_prev_text.is_empty() { 1.0 } else { 0.0 };
             self.lyric_line_started_at = now;
             self.lyric_cur_w = 0.0;
             self.lyric_prev_w = 0.0;
@@ -1765,6 +1824,7 @@ impl UiState {
             // Keep Studio at crisp 1.0x so controls never shrink or clip
             (536.0, 412.0, 26.0)
         } else if self.show_now_playing() {
+            // Wide enough for the power buttons
             let w = (504.0 * scale).min(CANVAS_W - 16.0);
             let h = match self.expanded_panel {
                 ExpandedPanel::Focus => 186.0 * scale,
@@ -1777,7 +1837,7 @@ impl UiState {
                     }
                 }
                 ExpandedPanel::Media => {
-                    let lyrics_extra = if self.has_expanded_lyrics() {
+                    let lyrics_extra = if self.lyric_room {
                         92.0 * scale
                     } else {
                         0.0
@@ -1926,9 +1986,45 @@ impl UiState {
             || self.wifi_pw_focused
     }
 
+    pub fn set_on_screen(&mut self, on: bool) {
+        self.on_screen = on;
+        self.shown_again = on;
+        self.dirty = true;
+    }
+
+    /// The Island's width is measured only when it is drawn. Shown again, it and its glass take their
+    /// new place at once: gliding there from the old one they would cut the text off.
+    fn place_when_shown_again(&mut self) {
+        if self.shown_again {
+            self.rest_at_target();
+            self.capsule_rect = RectF { x: self.cur_x, y: CAPSULE_Y, w: self.cur_w, h: self.cur_h };
+        }
+    }
+
+    /// The part of its way a glass block slides in `dt` seconds.
+    fn block_step(&self, dt: f32) -> f32 {
+        if self.shown_again { 1.0 } else { 1.0 - (-dt * BAR_BLOCK_SPRING).exp() }
+    }
+
+    fn rest_at_target(&mut self) {
+        (self.cur_w, self.cur_h, self.cur_r) = self.target_size();
+        self.cur_x = self.target_x(self.cur_w);
+    }
+
+    /// Hidden: only what was still moving comes to rest, so it isn't seen moving once shown again.
+    fn settling(&self) -> bool {
+        let pop_target = if self.pop_open && self.bar_mode { 1.0 } else { 0.0 };
+        self.is_spring_moving()
+            || (self.cal_t - self.cal_target()).abs() > 0.001
+            || (self.pop_t - pop_target).abs() > 0.001
+    }
+
     /// Returns true ONLY when pixels actually change every frame (springs, live EQ, lyric transitions, blinking caret).
     /// Static deadline timers (Volume HUD, notification banner, hover/collapse delay, steady lyric lines, idle trim) do NOT spin the GPU!
     pub fn is_animating(&self) -> bool {
+        if !self.on_screen {
+            return self.settling();
+        }
         let lyric_mode = !self.expanded && self.is_lyric_pill_active();
         let eq_active = self.media.has_session
             && self.media.is_playing
@@ -1962,7 +2058,7 @@ impl UiState {
                         >= 0.65)))
             || (self.show_now_playing()
                 && self.expanded_panel == ExpandedPanel::Media
-                && self.has_expanded_lyrics()
+                && self.lyric_room
                 && self.lyric_anim < 0.999);
 
         let title_marquee_active = (self.show_now_playing()
@@ -2017,6 +2113,7 @@ impl UiState {
         self.bar_mode
             && !self.expanded
             && self.media.has_session
+            && self.media.is_playing
             && self.idle_metrics.title_overflow
             && !self.is_lyric_pill_active()
     }
@@ -2096,6 +2193,13 @@ impl UiState {
         })
     }
 
+    /// How long to sleep for the next deadline. Hidden, one that only a drawn frame clears must not
+    /// wake the window over and over.
+    pub fn deadline_sleep_us(&self) -> Option<u64> {
+        let least = if self.on_screen { 0 } else { 100_000 };
+        self.next_deadline_us().map(|us| us.max(least))
+    }
+
     /// Returns desired frame interval in microseconds for continuous animations only:
     /// - Caps collapsed lyric transitions and Auto springs to 120Hz unless the user explicitly
     ///   selects a higher `target_fps`
@@ -2135,19 +2239,19 @@ impl UiState {
             auto_spring_us
         } else if self.idle_title_scrolling() {
             33_333 // 30Hz Top Bar "title · artist" marquee
-        } else if self.show_now_playing() && self.has_expanded_lyrics() && self.lyric_anim < 0.999
-        {
+        } else if self.show_now_playing() && self.lyric_room && self.lyric_anim < 0.999 {
             lyric_trans_us
-        } else if (!self.expanded
-            && self.is_lyric_pill_active()
-            && self.lyric_overflow_px > 0.5)
-            || (self.show_now_playing()
-                && self.expanded_panel == ExpandedPanel::Media
-                && self.title_has_overflow)
+        } else if self.show_now_playing()
+            && self.expanded_panel == ExpandedPanel::Media
+            && self.title_has_overflow
         {
-            16_666 // 60Hz silky horizontal marquee scroll (long titles/artists or fallback title)
-        } else if self.wifi_spinning() {
-            24_242 // 41Hz scan icon: under a pixel per step, and each frame repaints the glass popup
+            33_333 // 30Hz, as the Top Bar title: over a video, each popup frame costs DWM a lot
+        } else if (!self.expanded && self.is_lyric_pill_active() && self.lyric_overflow_px > 0.5)
+            || self.wifi_spinning()
+        {
+            // 41Hz long lyric line and Wi-Fi scan icon: about a pixel per step, and each frame
+            // repaints the glass.
+            24_242
         } else if self.media.has_session && self.media.is_playing {
             if self.expanded {
                 if self.wants_live_spectrum() {
@@ -2208,10 +2312,10 @@ impl UiState {
         if media_open && !self.media_popup_was_open {
             self.audio_picker_open = self.config.show_audio_devices;
             self.picker_scroll_y = 0.0;
-            effects.push(UiEffect::RefreshAudioDevices);
-            effects.push(UiEffect::RefreshMic);
+            effects.push(UiEffect::RefreshAudio);
             self.dirty = true;
         }
+        self.sync_lyric_room(media_open);
         self.media_popup_was_open = media_open;
 
         // Hover-to-open timer
@@ -2308,7 +2412,8 @@ impl UiState {
             }
             let target = if visible { 1.0 } else { 0.0 };
             if (self.notif_chip_t - target).abs() > 0.001 {
-                let k = 1.0 - (-dt.clamp(0.0, 0.05) * 11.0).exp();
+                // Hidden: at once, or it would still be fading when the bar is shown again.
+                let k = if self.on_screen { 1.0 - (-dt.clamp(0.0, 0.05) * 11.0).exp() } else { 1.0 };
                 self.notif_chip_t += (target - self.notif_chip_t) * k;
                 if (self.notif_chip_t - target).abs() <= 0.003 {
                     self.notif_chip_t = target;
@@ -2533,10 +2638,7 @@ impl UiState {
         let (tw, th, tr) = self.target_size();
         let tx = self.target_x(tw);
         if self.config.reduce_motion {
-            self.cur_w = tw;
-            self.cur_h = th;
-            self.cur_r = tr;
-            self.cur_x = tx;
+            self.rest_at_target();
         } else {
             let speed = 18.0 * self.config.animation_speed.clamp(0.3, 2.0);
             let alpha = 1.0 - (-speed * dt.clamp(0.001, 0.05)).exp();
@@ -2627,6 +2729,19 @@ impl UiState {
             self.volume_hud_until = Some(Instant::now() + std::time::Duration::from_millis(1600));
         }
         self.dirty = true;
+    }
+
+    /// The answer to `UiEffect::RefreshAudio`.
+    pub fn on_audio_read(&mut self, read: AudioRead) {
+        if self.audio_devices != read.outputs
+            || self.audio_inputs != read.inputs
+            || self.mic != read.mic
+        {
+            self.audio_devices = read.outputs;
+            self.audio_inputs = read.inputs;
+            self.mic = read.mic;
+            self.dirty = true;
+        }
     }
 
     pub fn on_media_update(&mut self, mut media: MediaInfo) {
@@ -3075,7 +3190,7 @@ impl UiState {
                     effects.push(UiEffect::SaveConfig);
                     self.picker_scroll_y = 0.0;
                     if self.audio_picker_open {
-                        effects.push(UiEffect::RefreshAudioDevices);
+                        effects.push(UiEffect::RefreshAudio);
                     }
                 }
                 WidgetAction::SelectAudioDevice(id) => {
@@ -4255,6 +4370,7 @@ impl UiState {
                 }
             }
         }
+        self.place_when_shown_again();
 
         let accent = Rgba::from_hex(&self.config.accent_color, 1.0);
         let crisp = self.config.font_sharpness != "smooth";
@@ -4271,6 +4387,12 @@ impl UiState {
         let lost = if crisp { ((2.4 - contrast) / 0.8).clamp(0.0, 1.0) } else { 0.0 };
         r.set_ink(ink.paler(0.65 * lost));
         r.set_tone(tone, self.config.art_strength.clamp(0.0, 2.0));
+        let pill_h = self.compact_pill_h(self.pill_scale());
+        self.island_out = self.bar_mode
+            && self.config.bar_style != "one"
+            && self.bar_groups_shown()[1].contains(&P_MUSIC)
+            && (self.expanded || self.show_studio() || self.capsule_rect.h > pill_h + 0.5);
+        let grown_area = self.grow_middle_block(r);
         // A popup that stayed out of the last frames is not in the area they leave to redraw
         let popup_area = [
             self.cal_last_area.filter(|_| self.cal_rect.is_some()),
@@ -4279,6 +4401,7 @@ impl UiState {
         .into_iter()
         .flatten()
         .filter(|_| !popup_same)
+        .chain(grown_area)
         .reduce(union_rectf);
         r.begin_frame(if lost > 0.0 { "glow" } else { &self.config.font_sharpness }, popup_area);
         if !self.show_studio() {
@@ -4301,12 +4424,8 @@ impl UiState {
         if !self.expanded && !self.is_spring_moving() {
             self.bar_island_left = Some(cx);
         }
-        let pill_h = self.compact_pill_h(self.pill_scale());
-        self.island_out = self.bar_mode
-            && self.config.bar_style != "one"
-            && self.bar_groups_shown()[1].contains(&P_MUSIC)
-            && (self.expanded || self.show_studio() || ch > pill_h + 0.5);
         let blocks_area = self.render_bar_blocks(r, &family, fscale, accent);
+        self.shown_again = false;
         let (ambient_art, ambient_opacity) =
             if self.config.ambient_glow && self.media.has_session && !self.show_studio() {
                 let op = if self.show_now_playing() { 0.58 } else { 0.34 };
@@ -4441,6 +4560,33 @@ impl UiState {
         r.end_frame_dirty(true, dx, dy, dw, dh);
         self.dirty = std::mem::take(&mut self.draw_again);
         self.bar_dirty = false;
+    }
+
+    /// The middle block in this frame, given it as it is on its own.
+    fn middle_block(&self, own: BarBlock) -> BarBlock {
+        if !self.island_out {
+            return own;
+        }
+        own.grown_over(self.capsule_rect, self.cur_r, self.compact_pill_h(self.pill_scale()))
+    }
+
+    /// Grows the middle block's glass with the Island before anything is drawn: the glass fits
+    /// what this very frame shows in it. Returns the area that changed.
+    fn grow_middle_block(&mut self, r: &mut NativeRenderer) -> Option<RectF> {
+        let own = self.bar_middle.filter(|_| self.island_out && self.bar_block_cur[1].is_some())?;
+        let mut cur = self.bar_block_cur;
+        cur[1] = Some(self.middle_block(own));
+        let moved = blocks_moved_area(&self.bar_block_cur, &cur, RectF::default())?;
+        self.set_blocks(r, cur, moved);
+        Some(moved)
+    }
+
+    /// Takes the bar's glass blocks over and has `moved`, what that changes, repainted.
+    fn set_blocks(&mut self, r: &mut NativeRenderer, blocks: [Option<BarBlock>; 3], moved: RectF) {
+        self.bar_block_cur = blocks;
+        r.set_bar_blocks(blocks);
+        self.bar_blocks_area = Some(self.bar_blocks_area.map_or(moved, |a| union_rectf(a, moved)));
+        self.bar_blocks_frames = 3;
     }
 
     /// Resolves `(prev2, prev, cur, next)` non-empty lyric texts around active playback time (0 allocs!).
@@ -6245,7 +6391,7 @@ impl UiState {
         let Some(bar) = self.bar_rect.filter(|_| self.bar_mode) else {
             if self.bar_block_cur.iter().any(Option::is_some) {
                 self.bar_block_cur = [None; 3];
-                r.set_bar_blocks(&[]);
+                r.set_bar_blocks([None; 3]);
             }
             self.bar_date_rect = None;
             self.bar_pills = [None; 7];
@@ -6531,7 +6677,7 @@ impl UiState {
         }
 
         // The glass blocks, each sliding to its new length.
-        let want: [Option<BarBlock>; 3] = if split {
+        let mut want: [Option<BarBlock>; 3] = if split {
             let top = if against { screen.y } else { bar.y };
             let radius = if look == "soft" { BAR_SOFT_RADIUS * u } else { bar.h * 0.5 };
             let block = |x0: f32, x1: f32, edge_l: bool, edge_r: bool| BarBlock {
@@ -6552,19 +6698,7 @@ impl UiState {
                     // A volume / system HUD in it: as wide as the HUD.
                     let hud = self.show_vol_hud() || self.show_system_hud();
                     let w = if hud { self.target_size().0 } else { self.bar_music_w(room) };
-                    let b = block(cx - w * 0.5, cx + w * 0.5, false, false);
-                    if !self.island_out {
-                        return b;
-                    }
-                    // Opening, open or closing: the block takes in the Island, its corners
-                    // turning into the Island's as it grows out of the bar.
-                    let cap = self.capsule_rect;
-                    let pill_h = self.compact_pill_h(self.pill_scale());
-                    let t = ((cap.h - pill_h) / 28.0).clamp(0.0, 1.0);
-                    let t = t * t * (3.0 - 2.0 * t);
-                    let (x0, x1) = (b.x.min(cap.x), (b.x + b.w).max(cap.x + cap.w));
-                    let (y0, y1) = (b.y.min(cap.y), (b.y + b.h).max(cap.y + cap.h));
-                    BarBlock { x: x0, y: y0, w: x1 - x0, h: y1 - y0, r: b.r + (self.cur_r - b.r) * t, ..b }
+                    block(cx - w * 0.5, cx + w * 0.5, false, false)
                 }),
                 any_right.then(|| block(right_start - inset, outer_r, false, against)),
             ]
@@ -6574,7 +6708,9 @@ impl UiState {
         let now_t = Instant::now();
         let dt = self.bar_block_at.map_or(0.0, |t| now_t.duration_since(t).as_secs_f32()).min(0.05);
         self.bar_block_at = Some(now_t);
-        let k = 1.0 - (-dt * BAR_BLOCK_SPRING).exp();
+        let k = self.block_step(dt);
+        self.bar_middle = want[1];
+        want[1] = want[1].map(|own| self.middle_block(own));
         let mut cur = self.bar_block_cur;
         let mut sliding = false;
         for (i, (c, w)) in cur.iter_mut().zip(want).enumerate() {
@@ -6590,26 +6726,10 @@ impl UiState {
                 _ => w,
             };
         }
-        if cur != self.bar_block_cur {
-            // The middle block grown into the Island reaches below the strip: its old and new
-            // shape, shadow included, are redrawn too.
-            let mid_area = [self.bar_block_cur[1], cur[1]]
-                .into_iter()
-                .flatten()
-                .filter(|m| m.y + m.h > bar.y + bar.h + 0.5)
-                .map(|m| {
-                    let (x, y, w, h) = m.rounded();
-                    RectF { x: x - 12.0, y, w: w + 24.0, h: h + 20.0 }
-                })
-                .reduce(union_rectf);
-            self.bar_block_cur = cur;
-            let blocks: Vec<BarBlock> = cur.into_iter().flatten().collect();
-            r.set_bar_blocks(&blocks);
-            // Drawn in the next frame, over the whole strip of the bar.
-            let strip = RectF { x: screen.x, y: screen.y, w: screen.w, h: bar.y + bar.h - screen.y };
-            let strip = mid_area.map_or(strip, |m| union_rectf(strip, m));
-            self.bar_blocks_area = Some(self.bar_blocks_area.map_or(strip, |a| union_rectf(a, strip)));
-            self.bar_blocks_frames = 3;
+        let strip = RectF { x: screen.x, y: screen.y, w: screen.w, h: bar.y + bar.h - screen.y };
+        if let Some(moved) = blocks_moved_area(&self.bar_block_cur, &cur, strip) {
+            // Drawn in the next frame.
+            self.set_blocks(r, cur, moved);
             self.draw_again = true;
         }
         if sliding {
@@ -7050,7 +7170,7 @@ impl UiState {
             if self.ctrl_passthrough {
                 r.pop_layer();
             }
-            r.pop_rect_clip();
+            r.pop_bar_clip();
         }
 
         if self.bar_blocks_frames > 0 {
@@ -8056,7 +8176,11 @@ impl UiState {
         }
         if self.active_win != a {
             self.active_win = a;
-            self.dirty = true;
+            if self.pop_open || self.pop_t > 0.0 {
+                self.dirty = true;
+            } else {
+                self.bar_dirty = true;
+            }
         }
     }
 
@@ -8231,8 +8355,14 @@ impl UiState {
                 (TRAY_CELL * cols as f32 + 32.0, ph)
             }
             BarPop::Privacy => {
-                let n = [&self.stats.camera_use, &self.stats.mic_use].iter().filter(|u| u.active).count();
-                (320.0, 44.0 + n.max(1) as f32 * 52.0)
+                // As wide as its longest line, with even padding all round.
+                let rows = self.privacy_rows(lang);
+                let text_w = rows.iter().fold(0.0f32, |m, (_, name, apps)| {
+                    m.max(r.measure_text_width(name, family, 13.5 * fscale, 700))
+                        .max(r.measure_text_width(apps, family, 12.0 * fscale, 500))
+                });
+                let n = rows.len().max(1) as f32;
+                ((text_w.ceil() + 76.0).clamp(200.0, 340.0), 16.0 + n * 48.0)
             }
             BarPop::SysMon => {
                 let n = if self.sysmon_show_hidden {
@@ -8433,35 +8563,44 @@ impl UiState {
         }
     }
 
-    /// The camera and microphone in use: each one's name and the apps using it.
+    /// What the Cam/Mic popup lists, the ones in use: (camera, device, apps).
+    fn privacy_rows(&self, lang: Lang) -> Vec<(bool, String, String)> {
+        let (cam, mic, unknown) = match lang {
+            Lang::Vi => ("Camera", "Micro", "Không rõ ứng dụng"),
+            Lang::Zh => ("摄像头", "麦克风", "未知应用"),
+            Lang::En => ("Camera", "Microphone", "Unknown app"),
+        };
+        [(true, &self.stats.camera_use, cam), (false, &self.stats.mic_use, mic)]
+            .into_iter()
+            .filter(|(_, u, _)| u.active)
+            .map(|(is_cam, u, kind)| {
+                let name = if u.device.is_empty() { kind.to_string() } else { ellipsize_chars(&u.device, 32) };
+                let apps = if u.apps.is_empty() { unknown.to_string() } else { ellipsize_chars(&u.apps.join(", "), 36) };
+                (is_cam, name, apps)
+            })
+            .collect()
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn draw_pop_privacy(&self, r: &mut NativeRenderer, rc: RectF, family: &str, fscale: f32, crisp: bool, ca: f32, lang: Lang) {
-        let (title, cam, mic, unknown) = match lang {
-            Lang::Vi => ("Đang sử dụng", "Camera", "Micro", "Không rõ ứng dụng"),
-            Lang::Zh => ("正在使用", "摄像头", "麦克风", "未知应用"),
-            Lang::En => ("In use", "Camera", "Microphone", "Unknown app"),
-        };
-        let pad = 18.0;
-        let text_w = rc.w - pad * 2.0 - 22.0;
-        let dim = Rgba::new(1.0, 1.0, 1.0, 0.62 * ca);
-        r.draw_text(title, rc.x + pad, rc.y + 18.0, rc.w - pad * 2.0, 20.0, family, 14.0 * fscale, 700, dim, TextAlign::Left, crisp);
-        let rows = [
-            (&self.stats.camera_use, cam, Rgba::u8(34, 197, 94, 1.0)),
-            (&self.stats.mic_use, mic, Rgba::u8(251, 146, 60, 1.0)),
-        ];
-        let mut y = rc.y + 50.0;
-        for (u, kind, col) in rows.into_iter().filter(|(u, ..)| u.active) {
-            let (cx, cy) = (rc.x + pad + 6.0, y + 12.0);
-            r.fill_circle(cx, cy, 6.0, col.with_alpha(0.28 * ca));
-            r.fill_circle(cx, cy, 3.6, col.with_alpha(ca));
-            let tx = rc.x + pad + 22.0;
-            let name = if u.device.is_empty() { kind.to_string() } else { ellipsize_chars(&u.device, 36) };
-            let white = Rgba::new(1.0, 1.0, 1.0, 0.96 * ca);
-            r.draw_text(&name, tx, y + 2.0, text_w, 20.0, family, 13.5 * fscale, 700, white, TextAlign::Left, crisp);
-            let apps = if u.apps.is_empty() { unknown.to_string() } else { ellipsize_chars(&u.apps.join(", "), 40) };
-            let soft = Rgba::new(1.0, 1.0, 1.0, 0.70 * ca);
-            r.draw_text(&apps, tx, y + 23.0, text_w, 18.0, family, 12.0 * fscale, 500, soft, TextAlign::Left, crisp);
-            y += 52.0;
+        let mut y = rc.y + 10.0;
+        for (is_cam, name, apps) in self.privacy_rows(lang) {
+            let row = RectF { x: rc.x + 10.0, y, w: rc.w - 20.0, h: 44.0 };
+            r.fill_rounded_rect(row.x, row.y, row.w, row.h, 13.0, Rgba::new(1.0, 1.0, 1.0, 0.07 * ca));
+            let col = if is_cam { Rgba::u8(34, 197, 94, 1.0) } else { Rgba::u8(251, 146, 60, 1.0) };
+            let (icx, mid) = (row.x + 20.0, row.y + row.h * 0.5);
+            r.fill_circle(icx, mid, 13.0, col.with_alpha(ca));
+            let ink = Rgba::new(1.0, 1.0, 1.0, ca);
+            if is_cam {
+                draw_camera_icon(r, icx, mid, ink, col.with_alpha(ca));
+            } else {
+                draw_mic_icon(r, icx, mid, false, ink);
+            }
+            let tx = row.x + 42.0;
+            let tw = row.x + row.w - 10.0 - tx;
+            r.draw_text(&name, tx, row.y + 4.0, tw, 19.0, family, 13.5 * fscale, 700, Rgba::new(1.0, 1.0, 1.0, 0.96 * ca), TextAlign::Left, crisp);
+            r.draw_text(&apps, tx, row.y + 22.0, tw, 17.0, family, 12.0 * fscale, 500, Rgba::new(1.0, 1.0, 1.0, 0.70 * ca), TextAlign::Left, crisp);
+            y += 48.0;
         }
     }
 
@@ -10534,7 +10673,7 @@ impl UiState {
         self.title_has_overflow = title_overflow > 0.5 || artist_overflow > 0.5;
 
         // Tight, balanced vertical rhythm + optional centered 3-line Liquid Glass Live Lyrics stage!
-        let show_lyr = self.has_expanded_lyrics();
+        let show_lyr = self.lyric_room;
         let lyrics_extra_h = if show_lyr { 92.0 * s } else { 0.0 };
         if show_lyr {
             let stage_x = cx + pad_x;
@@ -11600,6 +11739,12 @@ fn draw_skip_icon(r: &NativeRenderer, cx: f32, cy: f32, forward: bool, color: Rg
     }
 }
 
+fn draw_camera_icon(r: &NativeRenderer, cx: f32, cy: f32, ink: Rgba, lens: Rgba) {
+    r.fill_rounded_rect(cx - 3.0, cy - 6.5, 6.0, 3.0, 1.0, ink);
+    r.fill_rounded_rect(cx - 7.0, cy - 4.5, 14.0, 10.0, 2.5, ink);
+    r.fill_circle(cx, cy + 0.5, 3.0, lens);
+}
+
 fn draw_mic_icon(r: &NativeRenderer, cx: f32, cy: f32, muted: bool, color: Rgba) {
     let color = r.ink(color);
     r.fill_rounded_rect(cx - 2.6, cy - 7.0, 5.2, 9.0, 2.6, color);
@@ -11895,6 +12040,23 @@ fn union_rectf(a: RectF, b: RectF) -> RectF {
         w: (a.x + a.w).max(b.x + b.w) - x0,
         h: (a.y + a.h).max(b.y + b.h) - y0,
     }
+}
+
+/// The area to repaint when the bar's glass blocks (left, middle, right) go from `old` to `new`:
+/// the bar's whole strip only if a side block moved. The middle one, growing into its popup and
+/// back frame by frame, takes only its own old and new place, with its curves and shadow.
+fn blocks_moved_area(old: &[Option<BarBlock>; 3], new: &[Option<BarBlock>; 3], strip: RectF) -> Option<RectF> {
+    let side = (old[0] != new[0] || old[2] != new[2]).then_some(strip);
+    let middle = [old[1], new[1]]
+        .into_iter()
+        .flatten()
+        .filter(|_| old[1] != new[1])
+        .map(|m| {
+            let (x, y, w, h) = m.rounded();
+            let out = SOFT_FLARE * m.unit;
+            RectF { x: x - out, y, w: w + out * 2.0, h: h + 20.0 }
+        });
+    side.into_iter().chain(middle).reduce(union_rectf)
 }
 
 /// Circular usage gauge (YASB-style): faint track + arc clockwise from 12 o'clock.
@@ -13189,6 +13351,41 @@ mod tests {
     }
 
     #[test]
+    fn audio_read_behind_an_opening_popup_redraws_only_what_changed() {
+        let hw = HardwareProfile {
+            detected_refresh_hz: 60,
+            effective_fps_target: 60,
+            effective_hit_test_hz: 60,
+            cpu_cores: 4,
+            total_ram_gb: 8.0,
+            app_ram_mb: 10.0,
+        };
+        let mut ui = UiState::new(AppConfig::default(), hw);
+        let device = |id: &str| AudioDevice {
+            id: id.to_string(),
+            name: id.to_string(),
+            is_default: true,
+            is_headphone: false,
+            is_bluetooth: false,
+        };
+        let read = AudioRead {
+            outputs: vec![device("speakers")],
+            inputs: vec![device("mic")],
+            mic: Some(VolumeState { level: 40, muted: false }),
+        };
+        ui.dirty = false;
+        ui.on_audio_read(read.clone());
+        assert!(ui.dirty, "new devices are shown");
+        assert_eq!(ui.audio_devices, read.outputs);
+        assert_eq!(ui.audio_inputs, read.inputs);
+        assert_eq!(ui.mic, read.mic);
+
+        ui.dirty = false;
+        ui.on_audio_read(read);
+        assert!(!ui.dirty, "the same devices again cost no frame");
+    }
+
+    #[test]
     fn file_shelf_dedups_and_caps_at_twelve() {
         let hw = HardwareProfile {
             detected_refresh_hz: 60,
@@ -13209,6 +13406,204 @@ mod tests {
         let fx_dup = ui.on_files_dropped(vec!["c:\\tmp\\FILE_14.TXT".to_string()]);
         assert!(fx_dup.is_empty());
         assert_eq!(ui.config.pinned_files.len(), 12);
+    }
+
+    #[test]
+    fn hidden_window_neither_animates_nor_listens_to_the_music() {
+        let hw = HardwareProfile {
+            detected_refresh_hz: 60,
+            effective_fps_target: 60,
+            effective_hit_test_hz: 60,
+            cpu_cores: 4,
+            total_ram_gb: 8.0,
+            app_ram_mb: 10.0,
+        };
+        let mut ui = UiState::new(AppConfig::default(), hw);
+        ui.config.show_lyrics = false;
+        ui.config.visualizer_style = "bars".to_string();
+        ui.media.has_session = true;
+        ui.media.is_playing = true;
+        let (tw, th, tr) = ui.target_size();
+        (ui.cur_w, ui.cur_h, ui.cur_r) = (tw, th, tr);
+        ui.cur_x = ui.target_x(tw);
+        assert!(ui.is_animating() && ui.wants_live_spectrum());
+        ui.on_screen = false;
+        assert!(!ui.is_animating() && !ui.wants_live_spectrum());
+        // What was moving when it was hidden still comes to rest, so it isn't seen moving later.
+        ui.cur_w = tw + 40.0;
+        assert!(ui.is_animating());
+    }
+
+    #[test]
+    fn shown_again_the_island_has_its_new_width_at_once() {
+        let hw = HardwareProfile {
+            detected_refresh_hz: 60,
+            effective_fps_target: 60,
+            effective_hit_test_hz: 60,
+            cpu_cores: 8,
+            total_ram_gb: 16.0,
+            app_ram_mb: 12.0,
+        };
+        let mut ui = UiState::new(AppConfig::default(), hw);
+        ui.idle_measured_w = 200.0;
+        for _ in 0..200 {
+            ui.tick(0.02);
+        }
+        ui.set_on_screen(false);
+        ui.set_on_screen(true);
+        ui.idle_measured_w = 330.0;
+        ui.place_when_shown_again();
+        assert_eq!((ui.cur_w, ui.capsule_rect.w, ui.block_step(0.01)), (330.0, 330.0, 1.0));
+        // Drawn once, it glides as always.
+        ui.shown_again = false;
+        assert!(ui.block_step(0.01) < 0.5);
+        ui.idle_measured_w = 200.0;
+        ui.place_when_shown_again();
+        assert_eq!(ui.cur_w, 330.0);
+    }
+
+    #[test]
+    fn nothing_is_left_half_way_while_hidden() {
+        let hw = HardwareProfile {
+            detected_refresh_hz: 60,
+            effective_fps_target: 60,
+            effective_hit_test_hz: 60,
+            cpu_cores: 4,
+            total_ram_gb: 8.0,
+            app_ram_mb: 10.0,
+        };
+        let mut ui = UiState::new(AppConfig::default(), hw);
+        ui.bar_mode = true;
+        ui.on_screen = false;
+        ui.on_notification(NotifBanner::default());
+        ui.tick(0.008);
+        assert_eq!(ui.notif_chip_t, 1.0);
+        ui.notif_until = Some(Instant::now());
+        ui.tick(0.008);
+        ui.tick(0.008);
+        assert_eq!(ui.notif_chip_t, 0.0);
+        // A lyric line that changed is simply there.
+        let line = |time_secs: f64, text: &str| crate::lyrics::LyricLine { time_secs, text: text.to_string() };
+        (ui.media.has_session, ui.media.is_playing) = (true, true);
+        ui.media.title = "song".to_string();
+        ui.lyrics.track_key = "song|".to_string();
+        ui.lyrics.status = LyricStatus::Ready;
+        ui.lyrics.lines = vec![line(1.0, "first"), line(5.0, "second")];
+        for (secs, text) in [(2.0, "first"), (6.0, "second")] {
+            ui.display_pos_secs = secs;
+            ui.sync_active_lyric(Instant::now(), 0.008);
+            assert_eq!((ui.lyric_cur_text.as_str(), ui.lyric_anim), (text, 1.0));
+        }
+    }
+
+    /// An open media popup showing the lyrics of "a".
+    fn popup_with_lyrics() -> UiState {
+        let hw = HardwareProfile {
+            detected_refresh_hz: 60,
+            effective_fps_target: 60,
+            effective_hit_test_hz: 60,
+            cpu_cores: 4,
+            total_ram_gb: 8.0,
+            app_ram_mb: 10.0,
+        };
+        let mut ui = UiState::new(AppConfig::default(), hw);
+        (ui.media.has_session, ui.media.is_playing, ui.expanded) = (true, true, true);
+        ui.media.title = "a".to_string();
+        ui.lyrics = lyrics_of("a", LyricStatus::Ready);
+        ui.tick(0.008);
+        ui
+    }
+
+    fn lyrics_of(title: &str, status: LyricStatus) -> TrackLyrics {
+        let line = crate::lyrics::LyricLine { time_secs: 0.0, text: format!("line of {title}") };
+        TrackLyrics {
+            track_key: format!("{title}|"),
+            status,
+            lines: if status == LyricStatus::Ready { vec![line] } else { Vec::new() },
+            duration_secs: None,
+        }
+    }
+
+    #[test]
+    fn popup_keeps_the_lyric_room_while_the_next_songs_lyrics_are_looked_for() {
+        let mut ui = popup_with_lyrics();
+        let with_lyrics = ui.target_size();
+        // The new song first, then the word that its lyrics are being looked for.
+        ui.media.title = "b".to_string();
+        ui.tick(0.008);
+        assert_eq!(ui.target_size(), with_lyrics);
+        assert!(ui.lyric_cur_text.ends_with('b'), "the new title, not a line of the old song");
+        ui.lyrics = lyrics_of("b", LyricStatus::Loading);
+        ui.tick(0.008);
+        assert_eq!(ui.target_size(), with_lyrics);
+        ui.lyrics = lyrics_of("b", LyricStatus::NotFound);
+        ui.tick(0.008);
+        assert!(ui.target_size().1 < with_lyrics.1, "none found: the room goes");
+    }
+
+    #[test]
+    fn popup_buttons_stay_under_the_pointer_when_the_song_changes() {
+        let mut ui = popup_with_lyrics();
+        let with_lyrics = ui.target_size();
+        ui.widgets.push(HitItem {
+            rect: RectF { x: 0.0, y: 0.0, w: 30.0, h: 30.0 },
+            action: WidgetAction::MediaNext,
+        });
+        (ui.mouse_x, ui.mouse_y) = (10.0, 10.0);
+        ui.media.title = "b".to_string();
+        ui.lyrics = lyrics_of("b", LyricStatus::NotFound);
+        ui.tick(0.008);
+        assert_eq!(ui.target_size(), with_lyrics, "pointer on Next");
+        ui.mouse_x = 100.0;
+        ui.tick(0.008);
+        let without = ui.target_size();
+        assert!(without.1 < with_lyrics.1, "pointer gone");
+        // And back: a song that has lyrics waits for the pointer too.
+        ui.mouse_x = 10.0;
+        ui.media.title = "c".to_string();
+        ui.lyrics = lyrics_of("c", LyricStatus::Ready);
+        ui.tick(0.008);
+        assert_eq!(ui.target_size(), without);
+        ui.mouse_x = 100.0;
+        ui.tick(0.008);
+        assert_eq!(ui.target_size(), with_lyrics);
+    }
+
+    #[test]
+    fn hidden_window_sleeps_on_a_deadline_only_a_drawn_frame_clears() {
+        let hw = HardwareProfile {
+            detected_refresh_hz: 60,
+            effective_fps_target: 60,
+            effective_hit_test_hz: 60,
+            cpu_cores: 4,
+            total_ram_gb: 8.0,
+            app_ram_mb: 10.0,
+        };
+        let mut ui = UiState::new(AppConfig::default(), hw);
+        ui.volume_hud_until = Some(Instant::now());
+        assert_eq!(ui.deadline_sleep_us(), Some(500));
+        ui.on_screen = false;
+        assert!(ui.deadline_sleep_us().is_some_and(|us| us >= 100_000));
+    }
+
+    #[test]
+    fn window_change_repaints_only_the_bar_unless_a_popup_is_out() {
+        let hw = HardwareProfile {
+            detected_refresh_hz: 60,
+            effective_fps_target: 60,
+            effective_hit_test_hz: 60,
+            cpu_cores: 4,
+            total_ram_gb: 8.0,
+            app_ram_mb: 10.0,
+        };
+        let mut ui = UiState::new(AppConfig::default(), hw);
+        let win = |t: &str| Some(crate::widgets::ActiveWindow { title: t.to_string(), app: String::new(), icon: None });
+        (ui.dirty, ui.bar_dirty) = (false, false);
+        ui.set_active_window(win("one"));
+        assert!(!ui.dirty && ui.bar_dirty);
+        ui.pop_open = true;
+        ui.set_active_window(win("two"));
+        assert!(ui.dirty);
     }
 
     #[test]
@@ -13549,5 +13944,59 @@ mod tests {
         let mut ui2 = UiState::new(AppConfig::default(), hw);
         assert!(ui2.on_files_dropped(vec!["   ".to_string()]).is_empty());
         assert!(!ui2.expanded);
+    }
+
+    fn glass_block(x: f32, w: f32, h: f32) -> Option<BarBlock> {
+        Some(BarBlock { x, w, h, r: 14.0, soft: true, ..BarBlock::default() })
+    }
+
+    const STRIP: RectF = RectF { x: 0.0, y: 0.0, w: 1800.0, h: 34.0 };
+
+    #[test]
+    fn popup_growing_out_of_the_bar_repaints_only_itself() {
+        let old = [glass_block(0.0, 300.0, 34.0), glass_block(800.0, 200.0, 100.0), glass_block(1400.0, 400.0, 34.0)];
+        let mut new = old;
+        new[1] = glass_block(700.0, 400.0, 250.0);
+        let a = blocks_moved_area(&old, &new, STRIP).unwrap();
+        assert!(a.x > 300.0 && a.x + a.w < 1400.0, "reaches the side blocks: {a:?}");
+        assert!(a.x <= 700.0 - SOFT_FLARE && a.x + a.w >= 1100.0 + SOFT_FLARE, "cuts the curves: {a:?}");
+        assert!(a.y <= 0.0 && a.y + a.h >= 250.0 + 20.0, "cuts the shadow: {a:?}");
+    }
+
+    #[test]
+    fn a_closing_popup_repaints_the_place_it_leaves() {
+        let old = [None, glass_block(700.0, 400.0, 250.0), None];
+        let new = [None, glass_block(800.0, 200.0, 34.0), None];
+        let a = blocks_moved_area(&old, &new, STRIP).unwrap();
+        assert!(a.x <= 700.0 && a.x + a.w >= 1100.0 && a.y + a.h >= 250.0, "{a:?}");
+    }
+
+    #[test]
+    fn a_side_block_that_moves_repaints_the_strip() {
+        let old = [glass_block(0.0, 300.0, 34.0), glass_block(800.0, 200.0, 34.0), None];
+        let mut new = old;
+        new[0] = glass_block(0.0, 320.0, 34.0);
+        let a = blocks_moved_area(&old, &new, STRIP).unwrap();
+        assert!(a.x <= 0.0 && a.x + a.w >= 1800.0, "{a:?}");
+        assert!(blocks_moved_area(&old, &old, STRIP).is_none());
+    }
+
+    #[test]
+    fn middle_block_covers_the_popup_at_every_step() {
+        let bar = BarBlock { x: 800.0, w: 200.0, h: 34.0, r: 14.0, soft: true, ..BarBlock::default() };
+        let small = RectF { x: 820.0, y: 4.0, w: 160.0, h: 26.0 };
+        assert_eq!(bar.grown_over(small, 13.0, 26.0), bar);
+        let open = RectF { x: 700.0, y: 4.0, w: 400.0, h: 250.0 };
+        let g = bar.grown_over(open, 28.0, 26.0);
+        assert_eq!((g.x, g.y, g.w, g.h, g.r), (700.0, 0.0, 400.0, 254.0, 28.0));
+    }
+
+    #[test]
+    fn block_blur_stays_inside_both_frames() {
+        let a = BarBlock { x: 700.0, w: 400.0, h: 250.0, r: 20.0, soft: true, ..BarBlock::default() };
+        let b = BarBlock { x: 690.0, w: 420.0, h: 230.0, r: 24.0, ..a };
+        let i = a.inside_both(&b);
+        assert_eq!((i.x, i.y, i.w, i.h, i.r), (700.0, 0.0, 400.0, 230.0, 24.0));
+        assert_eq!(a.inside_both(&a), a);
     }
 }

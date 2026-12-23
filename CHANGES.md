@@ -1,8 +1,24 @@
 # What is different from the original
 
-GlassTopBar is a modified version of [Rustamic (Dynamic Rust)](https://github.com/AndrewQng/DynamicRust) by AndrewNg (AndrewQng), under GPL-3.0-only. It starts from v1.6.1 (commit `86d4586`, 8 December 2026) and was changed between 8 and 20 December 2026. Later versions of the original are not included.
+GlassTopBar is a modified version of [Rustamic (Dynamic Rust)](https://github.com/AndrewQng/DynamicRust) by AndrewNg (AndrewQng), under GPL-3.0-only. It starts from v1.6.1 (commit `86d4586`, 8 December 2026) and was changed between 8 and 23 December 2026. Later versions of the original are not included.
 
 The original commits are still in the history of this repository, so `git diff 86d4586` shows every line that changed.
+
+## 1.3.2, 23 December 2026
+
+Changed:
+
+- The camera and microphone popup is smaller: one row per device, with its icon and the apps using it, and no heading.
+- Popups open more steadily while another app keeps the graphics card busy, such as a video or its hover preview.
+- Less work for the graphics card: the frame rate follows the one chosen in Settings more closely, a second blur behind the bar is gone, and an opening popup repaints only its own part of the bar.
+- While a full-screen app covers the bar, or it is hidden from the tray menu, it stops drawing.
+- A long song title in the bar stands still while the music is paused.
+
+Fixed:
+
+- In the music popup, Previous, Play and Next stay in place when the song changes. Before, the lyric box went away and came back, so a quick second click on Next could land on the sound device list.
+- The music popup no longer stops for a moment while it opens to ask Windows for the sound devices.
+- Closing a menu in another app no longer wakes the bar.
 
 ## 1.3.1, 20 December 2026
 

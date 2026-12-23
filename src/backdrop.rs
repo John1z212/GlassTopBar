@@ -16,101 +16,19 @@ use windows::UI::Composition::{
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Foundation::E_FAIL;
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1Factory, CLSID_D2D1GaussianBlur, CLSID_D2D1Saturation, D2D1_FACTORY_TYPE_MULTI_THREADED,
+    D2D1CreateFactory, ID2D1Factory, CLSID_D2D1Saturation, D2D1_FACTORY_TYPE_MULTI_THREADED,
 };
 use windows::Win32::Graphics::Dxgi::IDXGISwapChain1;
 use windows::Win32::System::WinRT::Composition::{ICompositorDesktopInterop, ICompositorInterop};
 use windows::Win32::System::WinRT::Graphics::Direct2D::{
     IGraphicsEffectD2D1Interop, IGraphicsEffectD2D1Interop_Impl, GRAPHICS_EFFECT_PROPERTY_MAPPING,
-    GRAPHICS_EFFECT_PROPERTY_MAPPING_DIRECT,
 };
 use windows::Win32::System::WinRT::{
     CreateDispatcherQueueController, DispatcherQueueOptions, DQTAT_COM_NONE, DQTYPE_THREAD_CURRENT,
 };
 
-/// Native D2D1 Gaussian Blur effect bridged into Windows.UI.Composition (zero Win2D dependency!).
-#[implement(IGraphicsEffect, IGraphicsEffectSource, IGraphicsEffectD2D1Interop)]
-struct GaussianBlurEffect {
-    name: Mutex<HSTRING>,
-    blur_amount: f32,
-    source: IGraphicsEffectSource,
-}
-
-impl IGraphicsEffectSource_Impl for GaussianBlurEffect_Impl {}
-
-impl IGraphicsEffect_Impl for GaussianBlurEffect_Impl {
-    fn Name(&self) -> windows::core::Result<HSTRING> {
-        Ok(self.name.lock().map(|g| g.clone()).unwrap_or_default())
-    }
-
-    fn SetName(&self, name: &HSTRING) -> windows::core::Result<()> {
-        if let Ok(mut g) = self.name.lock() {
-            *g = name.clone();
-        }
-        Ok(())
-    }
-}
-
-impl IGraphicsEffectD2D1Interop_Impl for GaussianBlurEffect_Impl {
-    fn GetEffectId(&self) -> windows::core::Result<GUID> {
-        Ok(CLSID_D2D1GaussianBlur)
-    }
-
-    fn GetNamedPropertyMapping(
-        &self,
-        name: &PCWSTR,
-        index: *mut u32,
-        mapping: *mut GRAPHICS_EFFECT_PROPERTY_MAPPING,
-    ) -> windows::core::Result<()> {
-        let s = unsafe { name.to_string().unwrap_or_default() };
-        unsafe {
-            match s.as_str() {
-                "BlurAmount" => {
-                    *index = 0; // D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION
-                    *mapping = GRAPHICS_EFFECT_PROPERTY_MAPPING_DIRECT;
-                    Ok(())
-                }
-                _ => Err(windows::core::Error::from(
-                    windows::Win32::Foundation::E_INVALIDARG,
-                )),
-            }
-        }
-    }
-
-    fn GetPropertyCount(&self) -> windows::core::Result<u32> {
-        Ok(3)
-    }
-
-    fn GetProperty(&self, index: u32) -> windows::core::Result<IPropertyValue> {
-        let insp = match index {
-            0 => PropertyValue::CreateSingle(self.blur_amount)?, // StandardDeviation (px)
-            1 => PropertyValue::CreateUInt32(1)?,                // Optimization: Balanced (required for crisp DWM HostBackdrop blur!)
-            2 => PropertyValue::CreateUInt32(1)?,                // BorderMode: Hard (clean edges!)
-            _ => {
-                return Err(windows::core::Error::from(
-                    windows::Win32::Foundation::E_INVALIDARG,
-                ))
-            }
-        };
-        insp.cast()
-    }
-
-    fn GetSource(&self, index: u32) -> windows::core::Result<IGraphicsEffectSource> {
-        if index == 0 {
-            Ok(self.source.clone())
-        } else {
-            Err(windows::core::Error::from(
-                windows::Win32::Foundation::E_INVALIDARG,
-            ))
-        }
-    }
-
-    fn GetSourceCount(&self) -> windows::core::Result<u32> {
-        Ok(1)
-    }
-}
-
-/// Native D2D1 Saturation boost chained after GaussianBlur for luminous Apple-style Liquid Glass!
+/// Native D2D1 Saturation boost bridged into Windows.UI.Composition, for luminous Apple-style
+/// Liquid Glass.
 #[implement(IGraphicsEffect, IGraphicsEffectSource, IGraphicsEffectD2D1Interop)]
 struct SaturationEffect {
     name: Mutex<HSTRING>,
@@ -218,8 +136,6 @@ pub struct CompositionBackdrop {
     bar_last: Vec<BarBlock>,
     /// Builds the outlines of the "soft" blocks (Windows may read them from its own thread).
     path_factory: Option<ID2D1Factory>,
-    /// Near-invisible backdrop strip under the bar (see `update_bar`).
-    bar_reach: Option<SpriteVisual>,
     /// Top Bar popup and notification card: a blurred-backdrop sprite each (same brush), above the
     /// Island's.
     panel_visual: [Option<(SpriteVisual, CompositionRoundedRectangleGeometry)>; 2],
@@ -235,31 +151,20 @@ impl Drop for CompositionBackdrop {
     }
 }
 
-fn build_blur_brush(
+/// The backdrop, already blurred by Windows, with its colours boosted. No blur of our own on top:
+/// DWM redid it for every frame of whatever moves behind (a video), and it could not be told apart.
+fn build_backdrop_brush(
     compositor: &Compositor,
     host_backdrop: &windows::UI::Composition::CompositionBackdropBrush,
-    blur_sigma: f32,
     saturation: f32,
 ) -> Result<windows::UI::Composition::CompositionEffectBrush, String> {
     let src_param = CompositionEffectSourceParameter::Create(&HSTRING::from("backdrop"))
         .map_err(|e| e.to_string())?;
     let backdrop: IGraphicsEffectSource = src_param.cast().map_err(|e| e.to_string())?;
-    // The host backdrop is already blurred by Windows: a sigma of 0 uses it as it is (no
-    // second blur pass for DWM to redo whenever what is behind changes).
-    let blur: IGraphicsEffectSource = if blur_sigma > 0.0 {
-        GaussianBlurEffect {
-            name: Mutex::new(HSTRING::from("Blur")),
-            blur_amount: blur_sigma,
-            source: backdrop,
-        }
-        .into()
-    } else {
-        backdrop
-    };
     let sat: IGraphicsEffect = SaturationEffect {
         name: Mutex::new(HSTRING::from("Sat")),
         saturation,
-        source: blur,
+        source: backdrop,
     }
     .into();
 
@@ -308,7 +213,7 @@ impl CompositionBackdrop {
             let host_backdrop = compositor
                 .CreateHostBackdropBrush()
                 .map_err(|e| format!("CreateHostBackdropBrush failed: {e}"))?;
-            let clear_brush = build_blur_brush(&compositor, &host_backdrop, 0.0, 1.55)?;
+            let clear_brush = build_backdrop_brush(&compositor, &host_backdrop, 1.55)?;
 
             let backdrop_visual = compositor
                 .CreateSpriteVisual()
@@ -373,7 +278,6 @@ impl CompositionBackdrop {
                 bar_visuals: Vec::new(),
                 bar_last: Vec::new(),
                 path_factory: None,
-                bar_reach: None,
                 panel_visual: [None, None],
                 panel_last: [(-1.0, -1.0, -1.0, -1.0, -1.0, -1.0); 2],
             })
@@ -386,7 +290,7 @@ impl CompositionBackdrop {
             if frosted {
                 if self.frosted_brush.is_none() {
                     self.frosted_brush =
-                        build_blur_brush(&self.compositor, &self.host_backdrop, 18.0, 1.35).ok();
+                        build_backdrop_brush(&self.compositor, &self.host_backdrop, 1.35).ok();
                 }
                 if let Some(ref fb) = self.frosted_brush {
                     let _ = self.backdrop_visual.SetBrush(fb);
@@ -395,9 +299,6 @@ impl CompositionBackdrop {
                 let _ = self.backdrop_visual.SetBrush(&self.clear_brush);
             }
             for (v, _) in &self.bar_visuals {
-                let _ = v.SetBrush(&self.current_brush());
-            }
-            if let Some(ref v) = self.bar_reach {
                 let _ = v.SetBrush(&self.current_brush());
             }
             for (v, _) in self.panel_visual.iter().flatten() {
@@ -508,19 +409,6 @@ impl CompositionBackdrop {
                 Err(_) => return,
             }
         }
-        if self.bar_reach.is_none() && !blocks.is_empty() {
-            // DWM blurs the backdrop only inside the bounds of the window's backdrop visuals. A
-            // near-invisible strip under the bar keeps those bounds reaching below the bar at all
-            // times, so the bar's blur does not shift when the Island popup's backdrop appears.
-            self.bar_reach = (|| -> windows::core::Result<_> {
-                let v = self.compositor.CreateSpriteVisual()?;
-                v.SetBrush(&brush)?;
-                v.SetOpacity(0.01)?;
-                self._root.Children()?.InsertAtBottom(&v)?;
-                Ok(v)
-            })()
-            .ok();
-        }
         if self.path_factory.is_none() && blocks.iter().any(|k| k.soft) {
             self.path_factory = unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_MULTI_THREADED, None) }.ok();
         }
@@ -530,18 +418,6 @@ impl CompositionBackdrop {
                 continue;
             };
             let _ = self.place_bar_visual(v, clip, k);
-        }
-        if let Some(ref v) = self.bar_reach {
-            let Some(left) = blocks.iter().map(|k| k.x).reduce(f32::min) else {
-                let _ = v.SetIsVisible(false);
-                return;
-            };
-            let right = blocks.iter().map(|k| k.x + k.w).fold(left, f32::max);
-            let bottom = blocks.iter().map(|k| k.y + k.h).fold(0.0, f32::max);
-            let reach = (64.0 * blocks[0].unit).round();
-            let _ = v.SetOffset(Vector3 { X: left, Y: bottom, Z: 0.0 });
-            let _ = v.SetSize(Vector2 { X: right - left, Y: reach });
-            let _ = v.SetIsVisible(true);
         }
     }
 

@@ -59,6 +59,12 @@ pub fn resolve_fps_target(detected_hz: u32, configured_target: u32) -> u32 {
     }
 }
 
+/// How many display refreshes each frame lasts: as many as keep the rate within a tenth of the
+/// target (90 fps on 165 Hz: 2 refreshes = 82.5 fps, not all 165).
+pub fn refreshes_per_frame(refresh_hz: u32, target_hz: u32) -> u32 {
+    (refresh_hz * 10 / (target_hz.max(1) * 9)).max(1)
+}
+
 pub fn resolve_hit_test_hz(detected_hz: u32, configured_hit_hz: u32, configured_fps: u32) -> u32 {
     if configured_hit_hz > 0 {
         return configured_hit_hz.clamp(30, 500);
@@ -299,5 +305,23 @@ impl Drop for HighResTimer {
                 let _ = windows::Win32::Foundation::CloseHandle(h);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_rate_stays_near_the_one_asked_for() {
+        // 90 on 165 Hz ran at 165: twice the frames, twice the GPU work.
+        assert_eq!(refreshes_per_frame(165, 90), 2);
+        assert_eq!(refreshes_per_frame(165, 60), 3);
+        assert_eq!(refreshes_per_frame(165, 120), 1);
+        assert_eq!(refreshes_per_frame(165, 165), 1);
+        assert_eq!(refreshes_per_frame(144, 60), 2);
+        assert_eq!(refreshes_per_frame(240, 60), 4);
+        assert_eq!(refreshes_per_frame(60, 60), 1);
+        assert_eq!(refreshes_per_frame(60, 240), 1);
     }
 }

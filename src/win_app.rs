@@ -54,7 +54,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
     SetForegroundWindow, SetTimer, SetWindowDisplayAffinity, SetWindowLongW, SetWindowPos,
     ShowWindow, ShowWindowAsync, TranslateMessage, CS_HREDRAW, CS_VREDRAW, EVENT_SYSTEM_FOREGROUND,
-    EVENT_SYSTEM_MENUPOPUPEND, GWL_EXSTYLE, HWND_TOPMOST, IDC_ARROW,
+    GWL_EXSTYLE, HWND_TOPMOST, IDC_ARROW,
     MSG, MWMO_INPUTAVAILABLE, PBT_APMPOWERSTATUSCHANGE, PBT_POWERSETTINGCHANGE, PM_REMOVE, QS_ALLINPUT, SM_CXSCREEN,
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSENDCHANGING,
     SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
@@ -79,6 +79,9 @@ const WM_APP_FOREGROUND_CHECK: u32 = WM_APP + 11;
 const WM_APP_WIDGETS: u32 = WM_APP + 12;
 const WM_APP_SHELL: u32 = WM_APP + 13;
 const WM_APP_MEDIA_ICON: u32 = WM_APP + 14;
+const WM_APP_AUDIO_READ: u32 = WM_APP + 15;
+/// Answer to `UiEffect::RefreshAudio`, on its way to the UI.
+static AUDIO_READ: std::sync::Mutex<Option<audio::AudioRead>> = std::sync::Mutex::new(None);
 /// Icon fetched for a playing app, on its way to the UI: what it was looked up for, its PNG.
 type FetchedIcon = ((String, i32), Option<std::sync::Arc<Vec<u8>>>);
 static MEDIA_ICON_READY: std::sync::Mutex<Option<FetchedIcon>> = std::sync::Mutex::new(None);
@@ -362,6 +365,10 @@ fn clock_tick_ms(fast: bool) -> u32 {
 }
 
 fn sync_timers(ctx: &mut AppContext) {
+    let on_screen = ctx.visible && !ctx.hidden_by_fullscreen;
+    if ctx.ui.on_screen != on_screen {
+        ctx.ui.set_on_screen(on_screen);
+    }
     let want_sys = ctx.ui.wants_live_sys_stats();
     let prev_sys = ctx.sys_ctrl.active_flag.swap(want_sys, Ordering::Relaxed);
     if want_sys && !prev_sys {
@@ -407,7 +414,7 @@ fn sync_timers(ctx: &mut AppContext) {
 
         // 4. Hybrid in-game / elevated-app hover watchdog (handles games & Admin windows that block
         // WM_INPUT via UIPI or exclusive Raw Input â€” 120ms when idle -> 0.00% CPU, 16ms when active!)
-        let want_guard_ms = if ctx.visible && !ctx.hidden_by_fullscreen {
+        let want_guard_ms = if on_screen {
             if ctx.hover_guard_ms == 16 { 16 } else { 120 }
         } else {
             0
@@ -424,7 +431,7 @@ fn sync_timers(ctx: &mut AppContext) {
 
         // 4b. Unregister global mouse Raw Input when hidden/fullscreen so 1000-4000Hz gaming mice
         // never wake our UI thread while the Island is hidden!
-        let want_raw_mouse = ctx.visible && !ctx.hidden_by_fullscreen;
+        let want_raw_mouse = on_screen;
         if want_raw_mouse != ctx.raw_mouse_registered {
             let rid = RAWINPUTDEVICE {
                 usUsagePage: 0x01,
@@ -447,8 +454,10 @@ fn sync_timers(ctx: &mut AppContext) {
         }
 
         // 5. Laptop LCD brightness HUD monitor (ONLY on laptops with \\.\LCD + show_system_huds; 0 timers on desktops!)
-        let want_bright = ctx.has_laptop_lcd && ctx.ui.config.show_system_huds && ctx.visible;
+        let want_bright = ctx.has_laptop_lcd && ctx.ui.config.show_system_huds && on_screen;
         if want_bright && !ctx.brightness_timer_on {
+            // Changed while hidden: nothing to announce.
+            ctx.last_brightness = None;
             let _ = SetTimer(ctx.hwnd, TIMER_BRIGHTNESS_ID, 450, None);
             ctx.brightness_timer_on = true;
         } else if !want_bright && ctx.brightness_timer_on {
@@ -781,9 +790,9 @@ fn check_fullscreen_state(ctx: &mut AppContext) {
     }
 }
 
-/// Event-driven WinEventHook callback fired instantly (<1ms) on foreground changes and shell menu
-/// dismissals: posts an asynchronous check to our UI queue and returns immediately so Alt+Tab
-/// (especially from Chromium/Chrome) NEVER experiences synchronous DWM or Z-order stalls!
+/// Event-driven WinEventHook callback fired instantly (<1ms) on foreground changes: posts an
+/// asynchronous check to our UI queue and returns immediately so Alt+Tab (especially from
+/// Chromium/Chrome) NEVER experiences synchronous DWM or Z-order stalls!
 unsafe extern "system" fn win_event_proc(
     _hook: HWINEVENTHOOK,
     event: u32,
@@ -793,12 +802,12 @@ unsafe extern "system" fn win_event_proc(
     _event_thread: u32,
     _event_time: u32,
 ) {
-    if event != EVENT_SYSTEM_FOREGROUND && event != EVENT_SYSTEM_MENUPOPUPEND {
+    if event != EVENT_SYSTEM_FOREGROUND {
         return;
     }
     let target_hwnd = with_ctx(|ctx| ctx.hwnd);
     if let Some(hwnd) = target_hwnd {
-        let _ = PostMessageW(hwnd, WM_APP_FOREGROUND_CHECK, WPARAM(event as usize), LPARAM(0));
+        let _ = PostMessageW(hwnd, WM_APP_FOREGROUND_CHECK, WPARAM(0), LPARAM(0));
     }
 }
 
@@ -938,13 +947,6 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
                     ctx.ui.volume = next;
                 }
             }
-            UiEffect::RefreshMic => {
-                let next = audio::get_mic_volume().ok();
-                if ctx.ui.mic != next {
-                    ctx.ui.mic = next;
-                    ctx.ui.dirty = true;
-                }
-            }
             UiEffect::SetMicVolume(lvl) => {
                 if let Ok(next) = audio::set_mic_volume(lvl) {
                     ctx.ui.mic = Some(next);
@@ -966,13 +968,26 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
                 }
             }
             UiEffect::Power(restart) => system::power_off(restart),
-            UiEffect::RefreshAudioDevices => {
-                let devs = audio::list_output_devices();
-                if let Ok(mut g) = ctx.audio_devices_latest.lock() {
-                    *g = devs.clone();
-                }
-                ctx.ui.audio_devices = devs;
-                ctx.ui.audio_inputs = audio::list_input_devices();
+            UiEffect::RefreshAudio => {
+                // Asked for as the media popup opens: on this thread it would hold up the opening.
+                let hwnd_raw = ctx.hwnd.0 as isize;
+                let _ = std::thread::Builder::new()
+                    .name("audio-read".to_string())
+                    .stack_size(256 * 1024)
+                    .spawn(move || {
+                        let read = audio::read_all();
+                        if let Ok(mut g) = AUDIO_READ.lock() {
+                            *g = Some(read);
+                        }
+                        unsafe {
+                            let _ = PostMessageW(
+                                HWND(hwnd_raw as *mut _),
+                                WM_APP_AUDIO_READ,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                    });
             }
             UiEffect::SetAudioInputDevice(id) => {
                 let hwnd_raw = ctx.hwnd.0 as isize;
@@ -1453,6 +1468,17 @@ unsafe extern "system" fn wnd_proc(
             });
             LRESULT(0)
         }
+        WM_APP_AUDIO_READ => {
+            with_ctx(|ctx| {
+                if let Some(read) = AUDIO_READ.lock().ok().and_then(|mut g| g.take()) {
+                    if let Ok(mut g) = ctx.audio_devices_latest.lock() {
+                        g.clone_from(&read.outputs);
+                    }
+                    ctx.ui.on_audio_read(read);
+                }
+            });
+            LRESULT(0)
+        }
         WM_APP_AUDIO_DEVICES => {
             with_ctx(|ctx| {
                 if let Ok(devs) = ctx.audio_devices_latest.lock() {
@@ -1679,12 +1705,7 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_APP_FOREGROUND_CHECK => {
-            let event = wparam.0 as u32;
-            with_ctx(|ctx| {
-                if event == EVENT_SYSTEM_FOREGROUND {
-                    check_fullscreen_state(ctx);
-                }
-            });
+            with_ctx(check_fullscreen_state);
             LRESULT(0)
         }
         WM_APP_TRAY => {
@@ -2010,22 +2031,11 @@ pub fn run() {
         let _ = RegisterRawInputDevices(&rids, std::mem::size_of::<RAWINPUTDEVICE>() as u32);
     }
 
-    // Event-driven foreground & shell-menu hooks (<1ms fullscreen auto-hide!)
+    // Event-driven foreground hook (<1ms fullscreen auto-hide!)
     let fg_hook = unsafe {
         SetWinEventHook(
             EVENT_SYSTEM_FOREGROUND,
             EVENT_SYSTEM_FOREGROUND,
-            None,
-            Some(win_event_proc),
-            0,
-            0,
-            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
-        )
-    };
-    let menu_hook = unsafe {
-        SetWinEventHook(
-            EVENT_SYSTEM_MENUPOPUPEND,
-            EVENT_SYSTEM_MENUPOPUPEND,
             None,
             Some(win_event_proc),
             0,
@@ -2291,7 +2301,7 @@ pub fn run() {
                     ctx.ui.dirty = true;
                     sync_timers(ctx);
                 }
-                ctx.widgets_ctrl.set_active(ctx.ui.bar_mode);
+                ctx.widgets_ctrl.set_active(ctx.ui.bar_mode && ctx.ui.on_screen);
                 ctx.ui.bar_rect = topbar::layout().map(|l| RectF {
                     x: l.bar_x - l.offset_x,
                     y: l.bar_y,
@@ -2372,16 +2382,18 @@ pub fn run() {
                     let refresh_hz = ctx.perf.detected_refresh_hz.clamp(30, 500);
                     let target_hz =
                         perf::resolve_fps_target(refresh_hz, ctx.ui.config.target_fps);
-                    // The most refreshes per frame that still reaches the target rate
-                    // (60 fps on 165 Hz: 2 refreshes = 82.5 fps).
-                    let per_frame = (refresh_hz / target_hz.max(1)).max(1);
+                    let per_frame = perf::refreshes_per_frame(refresh_hz, target_hz);
                     // A present waits for 4 at most: the frame timer does the rest.
                     let interval = per_frame.min(4);
                     renderer.set_present_interval(interval, refresh_hz);
                     let mut rendered = false;
-                    let wants = animating || ctx.ui.dirty || ctx.ui.bar_dirty;
+                    let wants =
+                        animating || (ctx.ui.on_screen && (ctx.ui.dirty || ctx.ui.bar_dirty));
                     if wants && !renderer.present_busy() && renderer.frame_slot() {
-                        ctx.idle_trimmed = false;
+                        // The clock and the readings alone don't end an idle stretch.
+                        if animating || ctx.ui.dirty {
+                            ctx.idle_trimmed = false;
+                        }
                         crate::notifications::set_icon_dpi(ctx.dpi as u32);
                         // Before the new frame keeps the present thread busy: where presenting
                         // waits for the display, the call below finds it busy every time.
@@ -2423,7 +2435,7 @@ pub fn run() {
                             Some(d) => frame_sleep.min(d),
                             None => frame_sleep,
                         });
-                    } else if let Some(deadline_sleep) = ctx.ui.next_deadline_us() {
+                    } else if let Some(deadline_sleep) = ctx.ui.deadline_sleep_us() {
                         wait_us = Some(deadline_sleep);
                     }
                 } else if animating {
@@ -2436,7 +2448,7 @@ pub fn run() {
                         Some(d) => left.min(d),
                         None => left,
                     });
-                } else if let Some(deadline_sleep) = ctx.ui.next_deadline_us() {
+                } else if let Some(deadline_sleep) = ctx.ui.deadline_sleep_us() {
                     // Static deadline pending (e.g. Volume HUD or Notification banner):
                     // 0 GPU redraws! Just sleep in kernel until the exact deadline expires!
                     ctx.spectrum.set_active(false);
@@ -2511,11 +2523,6 @@ pub fn run() {
     if !fg_hook.is_invalid() {
         unsafe {
             let _ = UnhookWinEvent(fg_hook);
-        }
-    }
-    if !menu_hook.is_invalid() {
-        unsafe {
-            let _ = UnhookWinEvent(menu_hook);
         }
     }
     topbar::release();

@@ -62,6 +62,14 @@ pub struct AudioDevice {
     pub is_bluetooth: bool,
 }
 
+/// What the media popup shows of the sound devices.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioRead {
+    pub outputs: Vec<AudioDevice>,
+    pub inputs: Vec<AudioDevice>,
+    pub mic: Option<VolumeState>,
+}
+
 #[repr(C)]
 struct PolicyConfigVtbl {
     query_interface: *const c_void,
@@ -205,6 +213,15 @@ pub fn list_output_devices() -> Vec<AudioDevice> {
 /// Enumerates all active audio capture endpoints (microphones).
 pub fn list_input_devices() -> Vec<AudioDevice> {
     list_endpoints(eCapture, eConsole)
+}
+
+/// Asks Windows for all of `AudioRead`. It can take many milliseconds: never on the UI thread.
+pub fn read_all() -> AudioRead {
+    AudioRead {
+        outputs: list_output_devices(),
+        inputs: list_input_devices(),
+        mic: get_mic_volume().ok(),
+    }
 }
 
 /// Makes a capture endpoint (microphone) the Windows default for every role.

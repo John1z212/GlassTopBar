@@ -232,7 +232,10 @@ fn worker(hwnd_raw: isize, msg_id: u32, latest: Arc<Mutex<WidgetData>>, sh: Arc<
         } else if gpu.is_some() {
             gpu = None;
             last_gpu = None;
-            next.gpu = None;
+            // Hidden: the last reading stays until there is a new one.
+            if active {
+                next.gpu = None;
+            }
         }
 
         let emptied = sh.empty_bin.swap(false, Ordering::Relaxed);
