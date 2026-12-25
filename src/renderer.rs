@@ -2219,6 +2219,12 @@ impl NativeRenderer {
         );
     }
 
+    fn fill_shadow(&mut self, layers: &[ShadowLayer]) {
+        for &((x, y, w, h), rad, a) in layers {
+            self.fill_rounded_rect(x, y, w, h, rad, Rgba::new(0.0, 0.0, 0.0, a));
+        }
+    }
+
     /// `draw_liquid_capsule` in the rounded rect `(x, y, w, h, r)`, or in `shape` (its fill and its
     /// edge line) when given: the rect is then only where the light falls.
     #[allow(clippy::too_many_arguments)]
@@ -2234,30 +2240,34 @@ impl NativeRenderer {
         ambient_art: Option<&DecodedArt>,
         ambient_opacity: f32,
     ) {
+        use windows::Win32::Graphics::Direct2D::{D2D1_ANTIALIAS_MODE_ALIASED, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE};
         let rad = r.min(w * 0.5).min(h * 0.5).max(0.0);
 
         // 1. 6-layer cubic-feathered Gaussian drop shadow (33% fewer GPU fills than 9-layer, silky smooth!)
         let sh = shadow_intensity.clamp(0.0, 1.0);
         if sh > 0.005 {
-            const LAYERS: usize = 6;
             // The soft default, then clearly darker towards 100 %
             let sh = sh * (1.0 + (sh - 0.45).max(0.0) * 3.0);
-            for i in 0..LAYERS {
-                let t = (i as f32 + 0.5) / (LAYERS as f32);
-                let inv = 1.0 - t;
-                let spread_x = inv * 9.0;
-                let spread_top = inv * 5.0;
-                let spread_bot = inv * 10.5;
-                let y_off = inv * 5.8 + 1.0;
-                let layer_a = sh * (0.018 + 0.095 * t * t);
-                self.fill_rounded_rect(
-                    x - spread_x,
-                    y - spread_top + y_off,
-                    w + spread_x * 2.0,
-                    h + spread_top + spread_bot,
-                    rad + spread_x * 0.85,
-                    Rgba::new(0.0, 0.0, 0.0, layer_a),
-                );
+            let glass = (x, y, w, h);
+            let layers: [_; SHADOW_LAYERS] = std::array::from_fn(|i| shadow_layer(i, glass, rad, sh));
+            if let Some((l, t, r, b)) = shadow_core(glass, rad, self.px_scale()) {
+                // Where every layer covers the glass whole, one fill stands for them all; the
+                // layers themselves are drawn only around it. Whole pixels: no seam.
+                let clear = layers.iter().fold(1.0, |c, (_, _, a)| c * (1.0 - a));
+                self.set_brush(Rgba::new(0.0, 0.0, 0.0, 1.0 - clear));
+                unsafe {
+                    self.dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+                    self.dc.FillRectangle(&D2D_RECT_F { left: l, top: t, right: r, bottom: b }, &self.brush);
+                    self.dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                }
+                let (x0, y0, x1, y1) = (x - 40.0, y - 40.0, x + w + 40.0, y + h + 40.0);
+                for (left, top, right, bottom) in [(x0, y0, l, y1), (r, y0, x1, y1), (l, y0, r, t), (l, b, r, y1)] {
+                    unsafe { self.dc.PushAxisAlignedClip(&D2D_RECT_F { left, top, right, bottom }, D2D1_ANTIALIAS_MODE_ALIASED) };
+                    self.fill_shadow(&layers);
+                    self.pop_rect_clip();
+                }
+            } else {
+                self.fill_shadow(&layers);
             }
         }
 
@@ -2364,7 +2374,10 @@ impl NativeRenderer {
                     brush.SetCenter(D2D_POINT_2F { x: x + w * 0.5, y: y - h * 0.06 });
                     brush.SetRadiusX(w * 0.62);
                     brush.SetRadiusY((h * 0.52).max(22.0));
+                    // It ends there: nothing to paint below.
+                    self.push_rect_clip(x - 20.0, y - 20.0, w + 40.0, 22.0 + (h * 0.46).max(22.0 - h * 0.06));
                     fill!(brush);
+                    self.pop_rect_clip();
                 }
 
                 if let Some(ref brush) = cache.caustic {
@@ -3773,6 +3786,35 @@ fn load_embedded_fonts(
     }
 }
 
+const SHADOW_LAYERS: usize = 6;
+
+/// Its rect (x, y, w, h), corner radius and opacity.
+type ShadowLayer = ((f32, f32, f32, f32), f32, f32);
+
+/// One layer of the shadow under the glass `(x, y, w, h)`.
+fn shadow_layer(i: usize, (x, y, w, h): (f32, f32, f32, f32), rad: f32, sh: f32) -> ShadowLayer {
+    let t = (i as f32 + 0.5) / (SHADOW_LAYERS as f32);
+    let inv = 1.0 - t;
+    let spread_x = inv * 9.0;
+    let spread_top = inv * 5.0;
+    let spread_bot = inv * 10.5;
+    let y_off = inv * 5.8 + 1.0;
+    (
+        (x - spread_x, y - spread_top + y_off, w + spread_x * 2.0, h + spread_top + spread_bot),
+        rad + spread_x * 0.85,
+        sh * (0.018 + 0.095 * t * t),
+    )
+}
+
+/// Where every shadow layer covers the glass whole, on whole pixels (`k` per DIP): left, top, right,
+/// bottom. None for glass too small to be worth it.
+fn shadow_core((x, y, w, h): (f32, f32, f32, f32), rad: f32, k: f32) -> Option<(f32, f32, f32, f32)> {
+    let snap = |v: f32| (v * k).ceil() / k;
+    let (l, t) = (snap(x + rad + 8.0), snap(y + 2.0));
+    let (r, b) = (snap(x + w - rad - 8.0), snap(y + h));
+    (r - l > 60.0 && b - t > 60.0).then_some((l, t, r, b))
+}
+
 /// Whether a piece `w` wide at `x` lies wholly beside the clipped span (left, right), its shadow
 /// and glow included.
 fn beside(span: Option<(f32, f32)>, x: f32, w: f32) -> bool {
@@ -3793,5 +3835,24 @@ mod tests {
         assert!(!beside(span, 400.0, 90.0) && !beside(span, 710.0, 90.0));
         // The whole bar is drawn.
         assert!(!beside(None, 100.0, 80.0));
+    }
+
+    #[test]
+    fn the_shadow_core_is_inside_every_layer_and_on_whole_pixels() {
+        for k in [1.0, 1.25, 1.5, 1.75, 2.0] {
+            for (glass, rad) in [((411.3, 0.0, 504.7, 371.2), 26.0), ((8.0, 6.4, 300.0, 90.6), 45.0), ((0.0, 8.0, 700.0, 80.0), 0.0)] {
+                let (l, t, r, b) = shadow_core(glass, rad, k).unwrap();
+                for v in [l, t, r, b] {
+                    assert!((v * k - (v * k).round()).abs() < 0.01, "{v} at {k}");
+                }
+                for i in 0..SHADOW_LAYERS {
+                    let ((x, y, w, h), round, _) = shadow_layer(i, glass, rad, 1.0);
+                    // Between the corners the layer is a plain rect.
+                    assert!(l >= x + round && r <= x + w - round, "layer {i} sides at {k}");
+                    assert!(t >= y && b <= y + h, "layer {i} top and bottom at {k}");
+                }
+            }
+        }
+        assert!(shadow_core((0.0, 0.0, 120.0, 32.0), 16.0, 1.75).is_none());
     }
 }

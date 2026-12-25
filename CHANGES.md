@@ -1,8 +1,15 @@
 # What is different from the original
 
-GlassTopBar is a modified version of [Rustamic (Dynamic Rust)](https://github.com/AndrewQng/DynamicRust) by AndrewNg (AndrewQng), under GPL-3.0-only. It starts from v1.6.1 (commit `86d4586`, 8 December 2026) and was changed between 8 and 23 December 2026. Later versions of the original are not included.
+GlassTopBar is a modified version of [Rustamic (Dynamic Rust)](https://github.com/AndrewQng/DynamicRust) by AndrewNg (AndrewQng), under GPL-3.0-only. It starts from v1.6.1 (commit `86d4586`, 8 December 2026) and was changed between 8 and 25 December 2026. Later versions of the original are not included.
 
 The original commits are still in the history of this repository, so `git diff 86d4586` shows every line that changed.
+
+## 1.3.3, 25 December 2026
+
+Changed:
+
+- Opening and closing a popup takes less work from the graphics card in every frame, with the same look: the shadow under the glass and the light along its top are no longer painted where they can't be seen or can be done in one pass, and the blur behind the soft blocks keeps its curves instead of cutting a new outline each frame.
+- When a pill changes while a popup is moving, only that pill's own part of the bar is repainted, and only for as long as needed.
 
 ## 1.3.2, 23 December 2026
 

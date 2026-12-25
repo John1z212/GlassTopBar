@@ -72,29 +72,52 @@ pub fn soft_path(factory: &ID2D1Factory, b: &BarBlock, outline: bool) -> Result<
     }
 }
 
-/// A soft block for Windows.UI.Composition (the backdrop blur's clip), in pixels.
-#[implement(IGeometrySource2D, IGeometrySource2DInterop)]
-pub struct SoftSource {
-    block: BarBlock,
-    geo: ID2D1Geometry,
-}
-
-impl SoftSource {
-    pub fn create(factory: &ID2D1Factory, block: BarBlock) -> Result<IGeometrySource2D> {
-        let geo = soft_path(factory, &block, false)?.cast()?;
-        Ok(SoftSource { block, geo }.into())
+/// Only the curve (`f` across) a soft block makes at its left or right side.
+pub fn curve_path(factory: &ID2D1Factory, f: f32, left: bool) -> Result<ID2D1PathGeometry> {
+    let pt = |x, y| D2D_POINT_2F { x, y };
+    unsafe {
+        let geo = factory.CreatePathGeometry()?;
+        let sink = geo.Open()?;
+        let (from, to) = if left { (pt(0.0, 0.0), pt(f, f)) } else { (pt(0.0, f), pt(f, 0.0)) };
+        sink.BeginFigure(from, D2D1_FIGURE_BEGIN_FILLED);
+        sink.AddArc(&D2D1_ARC_SEGMENT {
+            point: to,
+            size: D2D_SIZE_F { width: f, height: f },
+            rotationAngle: 0.0,
+            sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+            arcSize: D2D1_ARC_SIZE_SMALL,
+        });
+        sink.AddLine(if left { pt(f, 0.0) } else { pt(0.0, 0.0) });
+        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+        sink.Close()?;
+        Ok(geo)
     }
 }
 
-impl IGeometrySource2D_Impl for SoftSource_Impl {}
+/// That curve for Windows.UI.Composition (the backdrop blur's clip), in pixels.
+#[implement(IGeometrySource2D, IGeometrySource2DInterop)]
+pub struct CurveSource {
+    f: f32,
+    left: bool,
+    geo: ID2D1Geometry,
+}
 
-impl IGeometrySource2DInterop_Impl for SoftSource_Impl {
+impl CurveSource {
+    pub fn create(factory: &ID2D1Factory, f: f32, left: bool) -> Result<IGeometrySource2D> {
+        let geo = curve_path(factory, f, left)?.cast()?;
+        Ok(CurveSource { f, left, geo }.into())
+    }
+}
+
+impl IGeometrySource2D_Impl for CurveSource_Impl {}
+
+impl IGeometrySource2DInterop_Impl for CurveSource_Impl {
     fn GetGeometry(&self) -> Result<ID2D1Geometry> {
         Ok(self.geo.clone())
     }
 
     fn TryGetGeometryUsingFactory(&self, factory: Option<&ID2D1Factory>) -> Result<ID2D1Geometry> {
         let factory = factory.ok_or_else(|| windows::core::Error::from(E_POINTER))?;
-        soft_path(factory, &self.block, false)?.cast()
+        curve_path(factory, self.f, self.left)?.cast()
     }
 }

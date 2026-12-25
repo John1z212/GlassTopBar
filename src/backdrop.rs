@@ -132,7 +132,7 @@ pub struct CompositionBackdrop {
     content_visual: SpriteVisual,
     last_rect: (f32, f32, f32, f32, f32, f32),
     /// Top Bar mode: a blurred-backdrop sprite (same brush) under each glass block of the bar.
-    bar_visuals: Vec<(SpriteVisual, CompositionGeometricClip)>,
+    bar_visuals: Vec<(SpriteVisual, CompositionGeometricClip, Option<Piece>)>,
     bar_last: Vec<BarBlock>,
     /// Builds the outlines of the "soft" blocks (Windows may read them from its own thread).
     path_factory: Option<ID2D1Factory>,
@@ -140,6 +140,51 @@ pub struct CompositionBackdrop {
     /// Island's.
     panel_visual: [Option<(SpriteVisual, CompositionRoundedRectangleGeometry)>; 2],
     panel_last: [(f32, f32, f32, f32, f32, f32); 2],
+}
+
+/// A sprite of the bar's blur (window pixels) and what cuts it.
+#[derive(Clone, Copy, PartialEq)]
+struct Piece {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    cut: Cut,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Cut {
+    /// A rounded rect (x, y, w, h) within the sprite and its radius; what reaches past the sprite
+    /// leaves that side square.
+    Round((f32, f32, f32, f32), f32),
+    /// Where a soft block curves out into the screen's top edge.
+    Curve { left: bool },
+}
+
+/// The blur under the bar's blocks: a rounded rect each, and for a soft one the curve at either
+/// side. The curves keep their shape while a block grows, so Windows has no new outline to cut for
+/// every frame.
+fn bar_pieces(blocks: &[BarBlock]) -> Vec<Piece> {
+    let mut pieces = Vec::new();
+    for k in blocks {
+        if !k.soft {
+            let (x, y, w, h) = k.rounded();
+            let r = k.r.min(w * 0.5).min(h * 0.5).max(0.0);
+            pieces.push(Piece { x, y, w, h, cut: Cut::Round((0.0, 0.0, w, h), r) });
+            continue;
+        }
+        let r = k.r.min(k.w * 0.5).min(k.h * 0.5).max(0.0);
+        let (left, right) = (if k.edge_l { r } else { 0.0 }, if k.edge_r { r } else { 0.0 });
+        pieces.push(Piece { x: k.x, y: k.y, w: k.w, h: k.h, cut: Cut::Round((-left, -r, k.w + left + right, k.h + r), r) });
+        let f = SOFT_FLARE * k.unit;
+        if !k.edge_l {
+            pieces.push(Piece { x: k.x - f, y: k.y, w: f, h: f, cut: Cut::Curve { left: true } });
+        }
+        if !k.edge_r {
+            pieces.push(Piece { x: k.x + k.w, y: k.y, w: f, h: f, cut: Cut::Curve { left: false } });
+        }
+    }
+    pieces
 }
 
 impl Drop for CompositionBackdrop {
@@ -298,7 +343,7 @@ impl CompositionBackdrop {
             } else {
                 let _ = self.backdrop_visual.SetBrush(&self.clear_brush);
             }
-            for (v, _) in &self.bar_visuals {
+            for (v, _, _) in &self.bar_visuals {
                 let _ = v.SetBrush(&self.current_brush());
             }
             for (v, _) in self.panel_visual.iter().flatten() {
@@ -394,54 +439,58 @@ impl CompositionBackdrop {
             return;
         }
         self.bar_last.clone_from(&blocks);
+        if self.path_factory.is_none() && blocks.iter().any(|k| k.soft) {
+            self.path_factory = unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_MULTI_THREADED, None) }.ok();
+        }
+        let pieces = bar_pieces(&blocks);
         let brush = self.current_brush();
-        while self.bar_visuals.len() < blocks.len() {
+        while self.bar_visuals.len() < pieces.len() {
             let created = (|| -> windows::core::Result<_> {
                 let v = self.compositor.CreateSpriteVisual()?;
                 v.SetBrush(&brush)?;
                 let clip = self.compositor.CreateGeometricClip()?;
                 v.SetClip(&clip)?;
                 self._root.Children()?.InsertAtBottom(&v)?;
-                Ok((v, clip))
+                Ok((v, clip, None))
             })();
             match created {
-                Ok(pair) => self.bar_visuals.push(pair),
+                Ok(made) => self.bar_visuals.push(made),
                 Err(_) => return,
             }
         }
-        if self.path_factory.is_none() && blocks.iter().any(|k| k.soft) {
-            self.path_factory = unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_MULTI_THREADED, None) }.ok();
-        }
-        for (i, (v, clip)) in self.bar_visuals.iter().enumerate() {
-            let Some(k) = blocks.get(i) else {
-                let _ = v.SetIsVisible(false);
+        for i in 0..self.bar_visuals.len() {
+            let want = pieces.get(i).copied();
+            let (v, clip, last) = &self.bar_visuals[i];
+            if *last == want {
                 continue;
+            }
+            let _ = match want {
+                Some(p) => self.place_piece(v, clip, *last, p),
+                None => v.SetIsVisible(false),
             };
-            let _ = self.place_bar_visual(v, clip, k);
+            self.bar_visuals[i].2 = want;
         }
     }
 
-    /// One bar block's blur sprite: a rounded rect cut by the screen edges, or the soft outline.
-    fn place_bar_visual(&self, v: &SpriteVisual, clip: &CompositionGeometricClip, k: &BarBlock) -> windows::core::Result<()> {
-        let (x, y, w, h) = if k.soft {
-            let f = (SOFT_FLARE * k.unit).ceil();
-            (k.x - f, k.y, k.w + f * 2.0, k.h)
-        } else {
-            k.rounded()
-        };
-        v.SetOffset(Vector3 { X: x, Y: y, Z: 0.0 })?;
-        v.SetSize(Vector2 { X: w, Y: h })?;
-        if k.soft {
-            let factory = self.path_factory.as_ref().ok_or_else(|| windows::core::Error::from(E_FAIL))?;
-            let local = BarBlock { x: k.x - x, y: 0.0, ..*k };
-            let path = CompositionPath::Create(&crate::barshape::SoftSource::create(factory, local)?)?;
-            clip.SetGeometry(&self.compositor.CreatePathGeometryWithPath(&path)?)?;
-        } else {
-            let geom = self.compositor.CreateRoundedRectangleGeometry()?;
-            geom.SetSize(Vector2 { X: w, Y: h })?;
-            let r = k.r.min(w * 0.5).min(h * 0.5).max(0.0);
-            geom.SetCornerRadius(Vector2 { X: r, Y: r })?;
-            clip.SetGeometry(&geom)?;
+    /// Moves a blur sprite to `p`; it gets a new outline only if that differs from the `last`.
+    fn place_piece(&self, v: &SpriteVisual, clip: &CompositionGeometricClip, last: Option<Piece>, p: Piece) -> windows::core::Result<()> {
+        v.SetOffset(Vector3 { X: p.x, Y: p.y, Z: 0.0 })?;
+        if last.is_none_or(|l| (l.w, l.h, l.cut) != (p.w, p.h, p.cut)) {
+            v.SetSize(Vector2 { X: p.w, Y: p.h })?;
+            match p.cut {
+                Cut::Round((x, y, w, h), r) => {
+                    let geom = self.compositor.CreateRoundedRectangleGeometry()?;
+                    geom.SetOffset(Vector2 { X: x, Y: y })?;
+                    geom.SetSize(Vector2 { X: w, Y: h })?;
+                    geom.SetCornerRadius(Vector2 { X: r, Y: r })?;
+                    clip.SetGeometry(&geom)?;
+                }
+                Cut::Curve { left } => {
+                    let factory = self.path_factory.as_ref().ok_or_else(|| windows::core::Error::from(E_FAIL))?;
+                    let path = CompositionPath::Create(&crate::barshape::CurveSource::create(factory, p.w, left)?)?;
+                    clip.SetGeometry(&self.compositor.CreatePathGeometryWithPath(&path)?)?;
+                }
+            }
         }
         v.SetIsVisible(true)
     }
@@ -502,6 +551,43 @@ impl CompositionBackdrop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_blur_pieces_make_up_the_glass_outline() {
+        use windows::Win32::Graphics::Direct2D::Common::D2D_POINT_2F;
+        let factory: ID2D1Factory = unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_MULTI_THREADED, None) }.unwrap();
+        let soft = BarBlock { x: 40.0, y: 0.0, w: 130.0, h: 70.0, r: 24.0, soft: true, unit: 1.75, ..Default::default() };
+        for k in [soft, BarBlock { edge_l: true, ..soft }, BarBlock { edge_r: true, ..soft }, BarBlock { h: 30.0, ..soft }] {
+            let glass = crate::barshape::soft_path(&factory, &k, false).unwrap();
+            let pieces = bar_pieces(&[k]);
+            for (px, py) in (0..220).flat_map(|x| (0..80).map(move |y| (x as f32 + 0.5, y as f32 + 0.5))) {
+                let at = |x, y| D2D_POINT_2F { x, y };
+                unsafe {
+                    // On the outline itself either may be off by a hair.
+                    if glass.StrokeContainsPoint(at(px, py), 1.0, None, None, 0.1).unwrap().as_bool() {
+                        continue;
+                    }
+                    let want = glass.FillContainsPoint(at(px, py), None, 0.1).unwrap().as_bool();
+                    let hit = pieces.iter().filter(|p| {
+                        let (x, y) = (px - p.x, py - p.y);
+                        if x < 0.0 || y < 0.0 || x > p.w || y > p.h {
+                            return false;
+                        }
+                        match p.cut {
+                            Cut::Round((l, t, w, h), r) => {
+                                let dx = (l + r - x).max(x - (l + w - r)).max(0.0);
+                                let dy = (t + r - y).max(y - (t + h - r)).max(0.0);
+                                x >= l && y >= t && x <= l + w && y <= t + h && dx * dx + dy * dy <= r * r
+                            }
+                            Cut::Curve { left } => crate::barshape::curve_path(&factory, p.w, left).unwrap().FillContainsPoint(at(x, y), None, 0.1).unwrap().as_bool(),
+                        }
+                    });
+                    // Exactly one piece: two would blur twice.
+                    assert_eq!(hit.count(), want as usize, "at {px},{py}, edges {} {}", k.edge_l, k.edge_r);
+                }
+            }
+        }
+    }
     use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
     use windows::Win32::Graphics::Direct3D11::{
         D3D11CreateDevice, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,

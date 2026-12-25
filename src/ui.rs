@@ -647,8 +647,7 @@ pub struct UiState {
     panel_req: [Option<PanelReq>; 3],
     panel_asked: [bool; 3],
     bar_group_area: [Option<RectF>; 3],
-    bar_blocks_frames: u8,
-    bar_blocks_area: Option<RectF>,
+    bar_repaint: RepaintArea,
     /// Top Bar: start of the current "title · artist" marquee cycle.
     title_marquee_t0: Instant,
     /// Top Bar calendar popup (hover the date pill).
@@ -945,8 +944,7 @@ impl UiState {
             panel_req: [None; 3],
             panel_asked: [false; 3],
             bar_group_area: [None; 3],
-            bar_blocks_frames: 0,
-            bar_blocks_area: None,
+            bar_repaint: RepaintArea::default(),
             title_marquee_t0: Instant::now(),
             bar_date_rect: None,
             cal_hover: false,
@@ -2074,7 +2072,7 @@ impl UiState {
             || title_marquee_active
             || self.focused_field.is_some()
             || self.notif_chip_moving()
-            || self.bar_blocks_frames > 0
+            || self.bar_repaint.pending()
             || self.idle_title_scrolling()
             || (self.cal_t - self.cal_target()).abs() > 0.001
             || self.rem_scroll != self.rem_scroll_to
@@ -2233,7 +2231,7 @@ impl UiState {
             || (self.cal_tail > 0 && self.cal_rect.is_none())
             || self.pop_moving()
             || (self.notif_tail > 0 && self.notif_chip_rect.is_none())
-            || self.bar_blocks_frames > 0
+            || self.bar_repaint.pending()
         {
             // Top Bar notification chip / calendar popup morphs run at the full spring rate.
             auto_spring_us
@@ -4585,8 +4583,7 @@ impl UiState {
     fn set_blocks(&mut self, r: &mut NativeRenderer, blocks: [Option<BarBlock>; 3], moved: RectF) {
         self.bar_block_cur = blocks;
         r.set_bar_blocks(blocks);
-        self.bar_blocks_area = Some(self.bar_blocks_area.map_or(moved, |a| union_rectf(a, moved)));
-        self.bar_blocks_frames = 3;
+        self.bar_repaint.add(moved);
     }
 
     /// Resolves `(prev2, prev, cur, next)` non-empty lyric texts around active playback time (0 allocs!).
@@ -6838,19 +6835,12 @@ impl UiState {
         };
         for i in 0..3 {
             if sig[i] != self.bar_blocks_sig[i] || group_area[i] != self.bar_group_area[i] {
-                // Repaint the group's old + new area for the next frames (flip chain keeps 2
-                // buffers).
+                // Repaint the group's old + new area.
                 self.bar_blocks_sig[i] = sig[i];
-                self.bar_blocks_frames = 3;
-                let changed = match (self.bar_group_area[i], group_area[i]) {
-                    (Some(a), Some(b)) => Some(union_rectf(a, b)),
-                    (a, b) => a.or(b),
-                };
+                for area in [self.bar_group_area[i], group_area[i]].into_iter().flatten() {
+                    self.bar_repaint.add(area);
+                }
                 self.bar_group_area[i] = group_area[i];
-                self.bar_blocks_area = match (self.bar_blocks_area, changed) {
-                    (Some(a), Some(b)) => Some(union_rectf(a, b)),
-                    (a, b) => a.or(b),
-                };
             }
         }
         let rect_at = |x: Option<f32>, w: f32, a: f32| x.filter(|_| a > 0.5).map(|x| RectF { x, y, w, h });
@@ -7173,17 +7163,7 @@ impl UiState {
             r.pop_bar_clip();
         }
 
-        if self.bar_blocks_frames > 0 {
-            self.bar_blocks_frames -= 1;
-            let out = self.bar_blocks_area;
-            if self.bar_blocks_frames == 0 {
-                self.bar_blocks_area = None;
-            }
-            out
-        } else {
-            self.bar_blocks_area = None;
-            None
-        }
+        self.bar_repaint.next_frame()
     }
 
 /// Top Bar: full-month calendar popup under the date pill — the same liquid glass, real-time
@@ -12059,6 +12039,30 @@ fn blocks_moved_area(old: &[Option<BarBlock>; 3], new: &[Option<BarBlock>; 3], s
     side.into_iter().chain(middle).reduce(union_rectf)
 }
 
+/// What changed on the bar and must be repainted in this frame and the two after it (the flip
+/// chain's other buffer still shows the old).
+#[derive(Default)]
+struct RepaintArea([Option<RectF>; 3]);
+
+impl RepaintArea {
+    fn add(&mut self, area: RectF) {
+        for a in &mut self.0 {
+            *a = Some(a.map_or(area, |a| union_rectf(a, area)));
+        }
+    }
+
+    fn pending(&self) -> bool {
+        self.0[0].is_some()
+    }
+
+    /// The part for this frame.
+    fn next_frame(&mut self) -> Option<RectF> {
+        let [now, next, last] = self.0;
+        self.0 = [next, last, None];
+        now
+    }
+}
+
 /// Circular usage gauge (YASB-style): faint track + arc clockwise from 12 o'clock.
 fn draw_usage_ring(r: &NativeRenderer, cx: f32, cy: f32, rad: f32, stroke: f32, frac: f32, col: Rgba) {
     r.draw_circle(cx, cy, rad, stroke, Rgba::new(1.0, 1.0, 1.0, 0.16));
@@ -13255,6 +13259,23 @@ fn wrap_lyric_to_block(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pill_changing_while_a_popup_opens_is_repainted_for_three_frames_only() {
+        let popup = RectF { x: 600.0, y: 0.0, w: 500.0, h: 300.0 };
+        let pill = RectF { x: 0.0, y: 0.0, w: 90.0, h: 30.0 };
+        let mut area = RepaintArea::default();
+        area.add(pill);
+        for frame in 0..6 {
+            // The popup moves in every frame.
+            area.add(popup);
+            let got = area.next_frame().unwrap();
+            assert_eq!(got.x, if frame < 3 { 0.0 } else { 600.0 }, "frame {frame}");
+        }
+        assert!(area.pending() && area.next_frame().is_some());
+        assert!(area.pending() && area.next_frame().is_some());
+        assert!(!area.pending() && area.next_frame().is_none());
+    }
 
     #[test]
     fn bar_date_and_time_formats() {
