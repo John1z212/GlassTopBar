@@ -41,6 +41,8 @@ const NOTIF_SETTINGS: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Noti
 const BANNER_KEY: &str = "s:banner";
 /// A full re-check now and then, in case an app's registry key was not where it was expected.
 const RESCAN_MS: u32 = 10 * 60 * 1000;
+/// Until the next try when Windows' banners could not be put back.
+const RETRY_MS: u32 = 10 * 1000;
 
 // ---------------------------------------------------------------- control
 
@@ -96,12 +98,16 @@ impl GuardCtrl {
 }
 
 fn run(want: Arc<AtomicBool>, quit: Arc<AtomicBool>, wake: isize) {
-    let mut g = Guard::default();
+    // A journal left behind (a crash its watchdog did not get to, or a run being replaced):
+    // those banners are still off, and its values are the ones to restore, now or later.
+    let journal = read_journal().map(|(_, entries)| entries).unwrap_or_default();
+    let mut g = Guard { journal, ..Default::default() };
     let wake = HANDLE(wake as *mut _);
     loop {
         let stop = quit.load(Ordering::Acquire);
         let on = want.load(Ordering::Acquire) && !stop;
-        if on != g.on {
+        // Off, but Windows' banners could not be put back: once more.
+        if on != g.on || (!on && !g.journal.is_empty()) {
             if on {
                 g.enable();
             } else {
@@ -115,7 +121,12 @@ fn run(want: Arc<AtomicBool>, quit: Arc<AtomicBool>, wake: isize) {
         if let Some(ev) = g.reg_event {
             handles.push(ev);
         }
-        let r = unsafe { WaitForMultipleObjects(&handles, false, if g.on { RESCAN_MS } else { INFINITE }) };
+        let wait = match (g.on, g.journal.is_empty()) {
+            (true, _) => RESCAN_MS,
+            (false, true) => INFINITE,
+            (false, false) => RETRY_MS,
+        };
+        let r = unsafe { WaitForMultipleObjects(&handles, false, wait) };
         if !g.on {
             continue;
         }
@@ -153,14 +164,7 @@ struct Guard {
 impl Guard {
     fn enable(&mut self) {
         self.on = true;
-        // A journal left behind (a crash its watchdog did not get to, or a run being replaced):
-        // those banners are still off, and its values are the ones to restore later.
-        if let Some((_, entries)) = read_journal() {
-            for e in entries {
-                if !self.journal.iter().any(|j| j.id == e.id && j.app == e.app) {
-                    self.journal.push(e);
-                }
-            }
+        if !self.journal.is_empty() {
             write_journal(&self.journal);
         }
         spawn_watchdog();
