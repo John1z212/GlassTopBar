@@ -366,10 +366,21 @@ impl ShellCtrl {
 
 // ---------------------------------------------------------------- thread
 
-/// Zalo windows to read: (window, when, tries so far)
-type ZaloPending = Vec<(HWND, Instant, u8)>;
+/// A Zalo popup to read.
+struct ZaloPopup {
+    hwnd: HWND,
+    due: Instant,
+    /// Tries so far, or `ZALO_WATCH`.
+    tries: u8,
+    shown: Instant,
+}
+type ZaloPending = Vec<ZaloPopup>;
 /// In place of a try count: the popup was read, watch it for another message.
 const ZALO_WATCH: u8 = u8::MAX;
+/// A popup that could not be read is given back after this, even if Zalo is only busy.
+const ZALO_UNREAD: Duration = Duration::from_secs(5);
+/// Nothing read after waiting this long: Zalo is busy (its main window opens or is minimized).
+const ZALO_BUSY: Duration = Duration::from_millis(300);
 
 struct Local {
     tray: HWND,
@@ -390,6 +401,30 @@ struct Local {
     ticks: u32,
     flyout_hook: HWINEVENTHOOK,
     flyout_fg_hook: HWINEVENTHOOK,
+}
+
+impl Local {
+    fn new(tray: HWND, icon_px: i32) -> Self {
+        Self {
+            tray,
+            fg: HWND::default(),
+            name_hook: HWINEVENTHOOK::default(),
+            name_pid: 0,
+            icon_cache: HashMap::new(),
+            icon_px,
+            zalo_hook: HWINEVENTHOOK::default(),
+            zalo_proc: HANDLE::default(),
+            zalo_main: HWND::default(),
+            zalo_exe: String::new(),
+            zalo_pending: Vec::new(),
+            res_icons: HashMap::new(),
+            zalo_seen: HashMap::new(),
+            zalo_seq: 0,
+            ticks: 0,
+            flyout_hook: HWINEVENTHOOK::default(),
+            flyout_fg_hook: HWINEVENTHOOK::default(),
+        }
+    }
 }
 
 thread_local! {
@@ -423,25 +458,7 @@ fn thread_main() {
     let tray = unsafe { create_tray_window() }.unwrap_or_default();
     sh.tray_hwnd.store(tray.0 as isize, Ordering::Release);
     LOCAL.with(|l| {
-        *l.borrow_mut() = Some(Local {
-            tray,
-            fg: HWND::default(),
-            name_hook: HWINEVENTHOOK::default(),
-            name_pid: 0,
-            icon_cache: HashMap::new(),
-            icon_px: ((16 * dpi).div_ceil(96)) as i32,
-            zalo_hook: HWINEVENTHOOK::default(),
-            zalo_proc: HANDLE::default(),
-            zalo_main: HWND::default(),
-            zalo_exe: String::new(),
-            zalo_pending: Vec::new(),
-            res_icons: HashMap::new(),
-            zalo_seen: HashMap::new(),
-            zalo_seq: 0,
-            ticks: 0,
-            flyout_hook: HWINEVENTHOOK::default(),
-            flyout_fg_hook: HWINEVENTHOOK::default(),
-        })
+        *l.borrow_mut() = Some(Local::new(tray, ((16 * dpi).div_ceil(96)) as i32))
     });
     let fg_hook = unsafe {
         SetWinEventHook(
@@ -1640,8 +1657,9 @@ pub fn zalo_window_shown(hwnd: HWND) {
         popup_veil::hide(hwnd);
     }
     let tray = with_local(|l| {
-        l.zalo_pending.retain(|(h, _, _)| *h != hwnd);
-        l.zalo_pending.push((hwnd, Instant::now() + Duration::from_millis(120), 0));
+        l.zalo_pending.retain(|p| p.hwnd != hwnd);
+        let shown = Instant::now();
+        l.zalo_pending.push(ZaloPopup { hwnd, due: shown + Duration::from_millis(120), tries: 0, shown });
         l.tray
     })
     .unwrap_or_default();
@@ -1652,16 +1670,26 @@ pub fn zalo_window_shown(hwnd: HWND) {
     }
 }
 
-fn zalo_read_due() {
+/// The state `zalo_read_due` works on, for a test's own thread.
+#[cfg(test)]
+pub fn start_reading_here() {
+    LOCAL.with(|l| *l.borrow_mut() = Some(Local::new(HWND::default(), 16)));
+}
+
+pub fn zalo_read_due() {
     let now = Instant::now();
     let (due, tray, left) = with_local(|l| {
         let (due, keep): (ZaloPending, ZaloPending) =
-            l.zalo_pending.drain(..).partition(|(_, t, _)| *t <= now);
+            l.zalo_pending.drain(..).partition(|p| p.due <= now);
         l.zalo_pending = keep;
         (due, l.tray, !l.zalo_pending.is_empty())
     })
     .unwrap_or_default();
-    for (hwnd, _, tries) in due {
+    let again = |hwnd, ms, tries, shown| {
+        let due = Instant::now() + Duration::from_millis(ms);
+        with_local(|l| l.zalo_pending.push(ZaloPopup { hwnd, due, tries, shown }));
+    };
+    for ZaloPopup { hwnd, tries, shown, .. } in due {
         if unsafe { !IsWindow(hwnd).as_bool() } {
             continue;
         }
@@ -1669,7 +1697,15 @@ fn zalo_read_due() {
         if watching && unsafe { !IsWindowVisible(hwnd).as_bool() } {
             continue;
         }
-        let (texts, call) = popup_texts(hwnd);
+        let asked = Instant::now();
+        let answers = popup_veil::answers(hwnd);
+        let (texts, call) = if answers { popup_texts(hwnd) } else { Default::default() };
+        let too_long = shown.elapsed() >= ZALO_UNREAD;
+        if texts.is_empty() && (!answers || asked.elapsed() >= ZALO_BUSY) && (watching || !too_long) {
+            // Its tries count from when it answers again.
+            again(hwnd, 300, if watching { ZALO_WATCH } else { 0 }, shown);
+            continue;
+        }
         if call {
             popup_veil::give_back(hwnd);
             continue;
@@ -1678,11 +1714,8 @@ fn zalo_read_due() {
         let same = with_local(|l| l.zalo_seen.get(&(hwnd.0 as isize)) == Some(&sig)).unwrap_or(false);
         // Just shown, it can still report the last message for a moment; the same text after the
         // last try is the same message sent again.
-        if !watching && (texts.is_empty() || same) && tries < 4 {
-            with_local(|l| {
-                l.zalo_pending
-                    .push((hwnd, Instant::now() + Duration::from_millis(200), tries + 1))
-            });
+        if !watching && (texts.is_empty() || same) && tries < 4 && !too_long {
+            again(hwnd, 200, tries + 1, shown);
             continue;
         }
         if texts.is_empty() {
@@ -1700,14 +1733,11 @@ fn zalo_read_due() {
         }
         // Messages that come while the popup is up only change its text: look again until it goes.
         if unsafe { IsWindowVisible(hwnd).as_bool() } {
-            with_local(|l| {
-                l.zalo_pending
-                    .push((hwnd, Instant::now() + Duration::from_millis(700), ZALO_WATCH))
-            });
+            again(hwnd, 700, ZALO_WATCH, shown);
         }
     }
-    let again = left || with_local(|l| !l.zalo_pending.is_empty()).unwrap_or(false);
-    if !again && !tray.is_invalid() {
+    let more = left || with_local(|l| !l.zalo_pending.is_empty()).unwrap_or(false);
+    if !more && !tray.is_invalid() {
         unsafe {
             let _ = KillTimer(tray, TIMER_ZALO);
         }

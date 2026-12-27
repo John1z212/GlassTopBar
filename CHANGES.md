@@ -11,6 +11,7 @@ Fixed:
 - Zalo's own message popup no longer flashes up before the bar shows the message.
 - When many Zalo messages came quickly, the last popup could stay on screen: it gets wider with every message, and the bar no longer knew it. The width does not matter any more.
 - An incoming Zalo call keeps its own popup, with its buttons.
+- While Zalo is busy, for example as its window opens, its popup stays out of sight and the tray icons no longer wait for it.
 
 ## 1.3.5, 27 December 2026
 

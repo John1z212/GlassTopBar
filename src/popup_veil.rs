@@ -72,8 +72,8 @@ pub fn is_call(controls: &[String]) -> bool {
     })
 }
 
-/// Setting a style waits for the window's app, without end if that hangs: asked first.
-fn answers(hwnd: HWND) -> bool {
+/// Setting a style or reading waits for the window's app, however long that is busy: asked first.
+pub fn answers(hwnd: HWND) -> bool {
     unsafe {
         SendMessageTimeoutW(hwnd, WM_NULL, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT, 300, None).0 != 0
     }
@@ -253,6 +253,55 @@ mod tests {
         unsafe {
             let _ = DestroyWindow(h);
         }
+    }
+
+    /// Zalo stops answering for some seconds while its main window opens or is minimized.
+    #[test]
+    fn a_popup_of_an_app_that_is_only_busy_stays_out_of_sight() {
+        use std::time::{Duration, Instant};
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        const BUSY: Duration = Duration::from_secs(4);
+        let (ready, window) = std::sync::mpsc::channel();
+        let app = std::thread::spawn(move || unsafe {
+            let h = popup();
+            show(h, 0);
+            hide(h);
+            ready.send(h.0 as isize).unwrap();
+            std::thread::sleep(BUSY);
+            let mut msg = MSG::default();
+            let end = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < end {
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&msg);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let _ = DestroyWindow(h);
+        });
+        let h = HWND(window.recv().unwrap() as *mut _);
+        let begun = Instant::now();
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        set_on(true);
+        crate::shell_win::start_reading_here();
+        crate::shell_win::zalo_window_shown(h);
+        let (mut seen, mut longest) = (None, Duration::ZERO);
+        while seen.is_none() && begun.elapsed() < Duration::from_millis(6500) {
+            let turn = Instant::now();
+            crate::shell_win::zalo_read_due();
+            longest = longest.max(turn.elapsed());
+            seen = (!unseen(h)).then(|| begun.elapsed());
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        set_on(false);
+        app.join().unwrap();
+        // This one says nothing, so it is given back, but only once it could have been read.
+        let seen = seen.expect("given back in the end");
+        assert!(seen > BUSY + Duration::from_millis(400), "seen after {seen:?}");
+        // The same thread answers for the tray icons.
+        assert!(longest < Duration::from_millis(900), "held up for {longest:?}");
     }
 
     #[test]
