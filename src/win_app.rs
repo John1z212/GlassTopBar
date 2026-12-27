@@ -3,7 +3,7 @@ use crate::audio::{AudioDevice, AudioSpectrum, VolumeState};
 use crate::config::AppConfig;
 use crate::lyrics::LyricsController;
 use crate::media::{MediaCommand, MediaController};
-use crate::notifications::{NotifWake, NotificationController};
+use crate::notifications::{window_exe_name, NotifWake, NotificationController};
 use crate::perf::{HighResTimer, PerfState};
 use crate::renderer::{BarSpec, NativeRenderer};
 use std::cell::RefCell;
@@ -23,7 +23,8 @@ use windows::Win32::Foundation::{
     RECT, WAIT_OBJECT_0, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
-    DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWA_USE_HOSTBACKDROPBRUSH,
+    DwmExtendFrameIntoClientArea, DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_CLOAKED,
+    DWMWA_USE_HOSTBACKDROPBRUSH,
 };
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, HMONITOR, MONITORINFO,
@@ -48,8 +49,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowExW, FindWindowW,
-    GetCursorPos, GetSystemMetrics, GetWindowLongW, GetWindowRect,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows, FindWindowExW, FindWindowW,
+    GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowLongW, GetWindowRect, IsWindowVisible,
     KillTimer, LoadCursorW, LoadIconW, MsgWaitForMultipleObjectsEx,
     PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
     SetForegroundWindow, SetTimer, SetWindowDisplayAffinity, SetWindowLongW, SetWindowPos,
@@ -57,7 +58,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GWL_EXSTYLE, HWND_TOPMOST, IDC_ARROW,
     MSG, MWMO_INPUTAVAILABLE, PBT_APMPOWERSTATUSCHANGE, PBT_POWERSETTINGCHANGE, PM_REMOVE, QS_ALLINPUT, SM_CXSCREEN,
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSENDCHANGING,
-    SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
+    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SET_WINDOW_POS_FLAGS, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
     WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR, WM_COMMAND,
     WM_DESTROY, WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES, WM_INPUT, WM_KEYDOWN,
     WM_LBUTTONDOWN, WM_LBUTTONUP,
@@ -182,18 +183,93 @@ const HSHELL_LANGUAGE: usize = 8;
 const DBT_DEVICEARRIVAL: usize = 0x8000;
 const DBT_DEVICEREMOVECOMPLETE: usize = 0x8004;
 
-/// Puts the window above every other one again without activating it.
-fn raise_topmost(hwnd: HWND) {
+/// Programs whose always-on-top windows stay above the bar: screen capture and measuring tools,
+/// Kaspersky's alerts, the Magnifier, the On-Screen Keyboard and Task Manager.
+const ABOVE_BAR: [&str; 11] = [
+    "snippingtool.exe",
+    "screenclippinghost.exe",
+    "powertoys.powerocr.exe",
+    "powertoys.colorpickerui.exe",
+    "powertoys.measuretoolui.exe",
+    "powertoys.zoomit.exe",
+    "avpui.exe",
+    "ksdeui.exe",
+    "magnify.exe",
+    "osk.exe",
+    "taskmgr.exe",
+];
+/// Those whose ordinary window covers the bar as well while it is in front.
+const ABOVE_BAR_IN_FRONT: [&str; 2] = ["avpui.exe", "ksdeui.exe"];
+
+/// The window the bar goes right below, or `HWND_TOPMOST` to go above every other one. `topmost`:
+/// the visible always-on-top windows of other programs, the topmost first. `front`: the window in
+/// front when it is an ordinary one.
+fn seat(topmost: &[(HWND, String)], front: Option<&(HWND, String)>) -> HWND {
+    if let Some((h, _)) = front.filter(|(_, exe)| ABOVE_BAR_IN_FRONT.contains(&exe.as_str())) {
+        return *h;
+    }
+    topmost.iter().rev().find(|(_, exe)| ABOVE_BAR.contains(&exe.as_str())).map_or(HWND_TOPMOST, |w| w.0)
+}
+
+fn is_topmost(hwnd: HWND) -> bool {
+    unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0 }
+}
+
+/// The window in front, unless it is an always-on-top one.
+fn ordinary_front() -> Option<(HWND, String)> {
+    let h = unsafe { GetForegroundWindow() };
+    if h.0.is_null() || is_topmost(h) {
+        return None;
+    }
+    Some((h, window_exe_name(h)?))
+}
+
+/// `seat` for the windows on the screen now.
+fn seat_now() -> HWND {
+    unsafe extern "system" fn each(h: HWND, lp: LPARAM) -> BOOL {
+        if !is_topmost(h) {
+            // The always-on-top windows come first.
+            return BOOL(0);
+        }
+        let mut cloaked = 0i32;
+        let _ = DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut cloaked as *mut i32 as *mut _, 4);
+        if IsWindowVisible(h).as_bool() && cloaked == 0 {
+            if let Some(exe) = window_exe_name(h) {
+                (*(lp.0 as *mut Vec<(HWND, String)>)).push((h, exe));
+            }
+        }
+        BOOL(1)
+    }
+    let mut topmost: Vec<(HWND, String)> = Vec::new();
     unsafe {
-        let _ = SetWindowPos(
-            hwnd,
-            HWND_TOPMOST,
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING | SWP_NOOWNERZORDER,
-        );
+        let _ = EnumWindows(Some(each), LPARAM(&mut topmost as *mut _ as isize));
+    }
+    seat(&topmost, ordinary_front().as_ref())
+}
+
+/// Puts the window above every other one but those of `ABOVE_BAR`, without activating it.
+fn raise_topmost(hwnd: HWND) {
+    raise_with(hwnd, SET_WINDOW_POS_FLAGS(0));
+}
+
+/// Shows the hidden window at its place. `ShowWindow` would put it above every other one.
+fn show_bar(hwnd: HWND) {
+    raise_with(hwnd, SWP_SHOWWINDOW);
+}
+
+fn raise_with(hwnd: HWND, more: SET_WINDOW_POS_FLAGS) {
+    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING | SWP_NOOWNERZORDER | more;
+    unsafe {
+        let _ = SetWindowPos(hwnd, seat_now(), 0, 0, 0, 0, flags);
+    }
+}
+
+/// Another window came to the front: goes below it when it covers the bar, and back up after one
+/// that did.
+fn keep_seat(hwnd: HWND) {
+    let covered = ordinary_front().is_some_and(|(_, exe)| ABOVE_BAR_IN_FRONT.contains(&exe.as_str()));
+    if covered || !is_topmost(hwnd) {
+        raise_topmost(hwnd);
     }
 }
 
@@ -498,7 +574,7 @@ fn position_window(hwnd: HWND, fallback_dpi: f32, k: f32, reserve: bool) -> (u32
     unsafe {
         let _ = SetWindowPos(
             hwnd,
-            HWND_TOPMOST,
+            seat_now(),
             final_x,
             final_y,
             phys_w,
@@ -583,7 +659,6 @@ fn set_click_through(hwnd: HWND, ignore: bool) {
         let ex = GetWindowLongW(hwnd, GWL_EXSTYLE);
         let base = (ex & !(WS_EX_APPWINDOW.0 as i32))
             | (WS_EX_TOOLWINDOW.0 as i32)
-            | (WS_EX_TOPMOST.0 as i32)
             | (WS_EX_NOREDIRECTIONBITMAP.0 as i32);
         let next = if ignore {
             base | (WS_EX_TRANSPARENT.0 as i32) | (WS_EX_LAYERED.0 as i32)
@@ -782,9 +857,7 @@ fn check_fullscreen_state(ctx: &mut AppContext) {
         sync_timers(ctx);
     } else if !should_hide && ctx.hidden_by_fullscreen {
         ctx.hidden_by_fullscreen = false;
-        unsafe {
-            let _ = ShowWindow(ctx.hwnd, SW_SHOWNOACTIVATE);
-        }
+        show_bar(ctx.hwnd);
         ctx.ui.dirty = true;
         sync_timers(ctx);
     }
@@ -919,9 +992,7 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
                 }
                 if !ctx.ui.config.fullscreen_auto_hide && ctx.hidden_by_fullscreen && ctx.visible {
                     ctx.hidden_by_fullscreen = false;
-                    unsafe {
-                        let _ = ShowWindow(ctx.hwnd, SW_SHOWNOACTIVATE);
-                    }
+                    show_bar(ctx.hwnd);
                 }
                 sync_lyrics_request(ctx);
                 sync_timers(ctx);
@@ -1691,7 +1762,7 @@ unsafe extern "system" fn wnd_proc(
         WM_APP_REVEAL => {
             with_ctx(|ctx| {
                 if !ctx.visible || ctx.hidden_by_fullscreen {
-                    let _ = ShowWindow(ctx.hwnd, SW_SHOWNOACTIVATE);
+                    show_bar(ctx.hwnd);
                     ctx.visible = true;
                     ctx.hidden_by_fullscreen = false;
                 }
@@ -1705,7 +1776,10 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_APP_FOREGROUND_CHECK => {
-            with_ctx(check_fullscreen_state);
+            with_ctx(|ctx| {
+                check_fullscreen_state(ctx);
+                keep_seat(ctx.hwnd);
+            });
             LRESULT(0)
         }
         WM_APP_TRAY => {
@@ -1730,7 +1804,7 @@ unsafe extern "system" fn wnd_proc(
             } else if event == WM_LBUTTONUP {
                 with_ctx(|ctx| {
                     if !ctx.visible || ctx.hidden_by_fullscreen {
-                        let _ = ShowWindow(ctx.hwnd, SW_SHOWNOACTIVATE);
+                        show_bar(ctx.hwnd);
                         ctx.visible = true;
                         ctx.hidden_by_fullscreen = false;
                     }
@@ -1769,14 +1843,11 @@ unsafe extern "system" fn wnd_proc(
                     with_ctx(|ctx| {
                         ctx.visible = !ctx.visible;
                         ctx.hidden_by_fullscreen = false;
-                        let _ = ShowWindow(
-                            ctx.hwnd,
-                            if ctx.visible {
-                                SW_SHOWNOACTIVATE
-                            } else {
-                                SW_HIDE
-                            },
-                        );
+                        if ctx.visible {
+                            show_bar(ctx.hwnd);
+                        } else {
+                            let _ = ShowWindow(ctx.hwnd, SW_HIDE);
+                        }
                         ctx.ui.dirty = true;
                         sync_timers(ctx);
                     });
@@ -1784,7 +1855,7 @@ unsafe extern "system" fn wnd_proc(
                 CMD_OPEN_STUDIO => {
                     with_ctx(|ctx| {
                         if !ctx.visible || ctx.hidden_by_fullscreen {
-                            let _ = ShowWindow(ctx.hwnd, SW_SHOWNOACTIVATE);
+                            show_bar(ctx.hwnd);
                             ctx.visible = true;
                             ctx.hidden_by_fullscreen = false;
                         }
@@ -2172,10 +2243,7 @@ pub fn run() {
         }
     });
     set_click_through(hwnd, true);
-    unsafe {
-        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-    }
-    raise_topmost(hwnd);
+    show_bar(hwnd);
 
     // Demand-driven 0%-idle-CPU / 240Hz-native GPU event loop!
     let mut renderer_opt = Some(renderer);
@@ -2554,5 +2622,36 @@ mod tests {
             after_drop.is_some(),
             "mutex must be re-acquirable after first instance exits"
         );
+    }
+
+    fn win(id: isize, exe: &str) -> (HWND, String) {
+        (HWND(id as *mut _), exe.to_string())
+    }
+
+    #[test]
+    fn the_bar_goes_above_ordinary_and_unlisted_topmost_windows() {
+        assert_eq!(seat(&[], None), HWND_TOPMOST);
+        let others = [win(1, "game.exe"), win(2, "explorer.exe")];
+        assert_eq!(seat(&others, Some(&win(3, "chrome.exe"))), HWND_TOPMOST);
+    }
+
+    #[test]
+    fn the_bar_stays_below_the_capture_overlay_and_antivirus_alerts() {
+        for exe in ["snippingtool.exe", "avpui.exe", "ksdeui.exe"] {
+            assert_eq!(seat(&[win(1, exe), win(2, "game.exe")], None), win(1, "").0, "{exe}");
+        }
+        // Below the lowest of them, wherever it lies.
+        let mixed = [win(1, "avpui.exe"), win(2, "game.exe"), win(3, "snippingtool.exe"), win(4, "x.exe")];
+        assert_eq!(seat(&mixed, None), win(3, "").0);
+    }
+
+    #[test]
+    fn only_the_antivirus_window_in_front_covers_the_bar_when_it_is_an_ordinary_one() {
+        assert_eq!(seat(&[], Some(&win(5, "avpui.exe"))), win(5, "").0);
+        assert_eq!(seat(&[win(1, "snippingtool.exe")], Some(&win(5, "avpui.exe"))), win(5, "").0);
+        // Snipping Tool's editor and Task Manager are ordinary app windows.
+        for exe in ["snippingtool.exe", "taskmgr.exe"] {
+            assert_eq!(seat(&[], Some(&win(5, exe))), HWND_TOPMOST, "{exe}");
+        }
     }
 }

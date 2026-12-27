@@ -1,8 +1,9 @@
 // Rustamic: Windows shell services for the Top Bar, on one background thread:
 // - the active window (title + app icon) for the bar's left side,
 // - a notification-area (tray) host: a hidden `Shell_TrayWnd` placed ahead of Explorer's, so
-//   `Shell_NotifyIcon` reaches it first; every message is forwarded to Explorer's taskbar, which
-//   keeps working exactly as before (and simply takes over again when the app exits),
+//   `Shell_NotifyIcon` reaches it first; every message is handed down to the next one below, in
+//   the end Explorer's taskbar, which keeps working exactly as before (and simply takes over again
+//   when the app exits),
 // - the toast-banner guard (`wpn_win`, its own thread): Windows' own banners off while the app
 //   shows notifications itself,
 // - Zalo, which shows its own popup windows instead of Windows toasts.
@@ -31,13 +32,13 @@ use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVE
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
     EnumChildWindows, EnumWindows, FindWindowExW, GetAncestor, GetClassNameW, GetForegroundWindow, GetMessageW,
-    GetWindowLongW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsWindow,
+    GetShellWindow, GetWindowLongW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsWindow,
     IsWindowVisible, KillTimer, PostMessageW,
     PostThreadMessageW, RegisterClassExW, RegisterWindowMessageW, SendMessageTimeoutW,
     SendNotifyMessageW, SetTimer, SetWindowPos, TranslateMessage, EVENT_OBJECT_NAMECHANGE,
     EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND, GA_ROOT, GWL_EXSTYLE, HICON, HWND_BROADCAST,
     HWND_TOPMOST, MSG, SMTO_ABORTIFHUNG,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
     WM_COMMAND, WM_CONTEXTMENU, WM_GETICON, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER, WM_USER, WNDCLASSEXW,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
@@ -371,7 +372,6 @@ const ZALO_WATCH: u8 = u8::MAX;
 
 struct Local {
     tray: HWND,
-    real_tray: HWND,
     fg: HWND,
     name_hook: HWINEVENTHOOK,
     name_pid: u32,
@@ -424,7 +424,6 @@ fn thread_main() {
     LOCAL.with(|l| {
         *l.borrow_mut() = Some(Local {
             tray,
-            real_tray: HWND::default(),
             fg: HWND::default(),
             name_hook: HWINEVENTHOOK::default(),
             name_pid: 0,
@@ -567,6 +566,37 @@ fn file_stem(path: &str) -> &str {
     name.rsplit_once('.').map_or(name, |(s, _)| s)
 }
 
+/// Whether the window belongs to the companion dock app, which this app never takes for another
+/// app's. Its own window classes all start with `TaskbarDock`; the plain windows it has besides
+/// are known by the process of its `TaskbarDockHost`.
+pub fn is_dock_window(hwnd: HWND) -> bool {
+    struct Find {
+        pid: u32,
+        found: bool,
+    }
+    unsafe extern "system" fn each(h: HWND, lp: LPARAM) -> BOOL {
+        let f = &mut *(lp.0 as *mut Find);
+        f.found = class_starts_with(h, "TaskbarDockHost") && pid_of(h) == f.pid;
+        BOOL(!f.found as i32)
+    }
+    if class_starts_with(hwnd, "TaskbarDock") {
+        return true;
+    }
+    let mut f = Find { pid: pid_of(hwnd), found: false };
+    if f.pid != 0 {
+        unsafe {
+            let _ = EnumWindows(Some(each), LPARAM(&mut f as *mut Find as isize));
+        }
+    }
+    f.found
+}
+
+fn class_starts_with(hwnd: HWND, prefix: &str) -> bool {
+    let mut buf = [0u16; 64];
+    let n = unsafe { GetClassNameW(hwnd, &mut buf) }.max(0) as usize;
+    n >= prefix.len() && prefix.bytes().zip(buf).all(|(p, c)| c == p as u16)
+}
+
 /// Windows the label ignores: switching to them leaves it as it was.
 fn is_transient_class(cls: &str) -> bool {
     matches!(
@@ -587,7 +617,7 @@ fn foreground_changed(hwnd: HWND) {
         return;
     }
     let cls = class_of(hwnd);
-    if is_transient_class(&cls) {
+    if is_transient_class(&cls) || is_dock_window(hwnd) {
         return;
     }
     let pid = pid_of(hwnd);
@@ -796,23 +826,32 @@ fn resource_icon_png(hicon: HICON, px: u32) -> Option<Arc<Vec<u8>>> {
 
 // ---------------------------------------------------------------- tray host
 
-/// Explorer's taskbar (never the tray host this app puts in front of it).
+/// Every `Shell_TrayWnd`, the topmost first: Explorer's, ours and those of other tray hosts.
+fn tray_windows() -> Vec<HWND> {
+    let next = |prev| unsafe { FindWindowExW(HWND::default(), prev, w!("Shell_TrayWnd"), PCWSTR::null()) };
+    std::iter::successors(next(HWND::default()).ok(), |h| next(*h).ok()).take(16).collect()
+}
+
+/// Explorer's own taskbar among them.
+fn explorers(windows: &[HWND]) -> Option<HWND> {
+    let shell = pid_of(unsafe { GetShellWindow() });
+    windows.iter().copied().find(|h| shell != 0 && pid_of(*h) == shell)
+}
+
 pub fn real_taskbar() -> Option<HWND> {
-    let ours = shared().map_or(0, |s| s.tray_hwnd.load(Ordering::Acquire));
-    let mut prev = HWND::default();
-    unsafe {
-        for _ in 0..8 {
-            let h = FindWindowExW(HWND::default(), prev, w!("Shell_TrayWnd"), PCWSTR::null()).ok()?;
-            if h.is_invalid() {
-                return None;
-            }
-            if h.0 as isize != ours {
-                return Some(h);
-            }
-            prev = h;
-        }
-    }
-    None
+    explorers(&tray_windows())
+}
+
+/// Whether the tray host has to climb: only past Explorer's taskbar. Another host above it hands
+/// down all it hears, and two that both want to be first would push each other for ever.
+fn must_climb<T: PartialEq>(windows: &[T], ours: T, real: T) -> bool {
+    windows.iter().find(|h| **h == ours || **h == real) == Some(&real)
+}
+
+/// Who gets what the tray host hears: the next one below, never one above (that would send it
+/// round for ever). Explorer's taskbar if there is none, as while the host is lowered.
+fn next_down<T: PartialEq + Copy>(windows: &[T], ours: T, real: Option<T>) -> Option<T> {
+    windows.iter().copied().skip_while(|h| *h != ours).nth(1).or(real)
 }
 
 unsafe fn create_tray_window() -> Option<HWND> {
@@ -867,52 +906,39 @@ pub fn with_explorer_first<R>(f: impl FnOnce() -> R) -> R {
     r
 }
 
-/// Keeps the tray host the first `Shell_TrayWnd` in the Z-order (what `Shell_NotifyIcon` finds),
-/// with the taskbar's rectangle for apps that read it.
+/// Keeps the tray host above Explorer's taskbar in the Z-order (`Shell_NotifyIcon` finds the first
+/// `Shell_TrayWnd`), with the taskbar's rectangle for apps that read it.
 fn raise_tray() {
     let Some(sh) = shared() else { return };
     let ours = HWND(sh.tray_hwnd.load(Ordering::Acquire) as *mut _);
-    if ours.is_invalid() {
-        return;
-    }
+    let windows = tray_windows();
+    let Some(real) = explorers(&windows).filter(|_| !ours.is_invalid()) else { return };
+    let mut want = RECT::default();
+    let mut have = RECT::default();
     unsafe {
-        let first = FindWindowExW(HWND::default(), HWND::default(), w!("Shell_TrayWnd"), PCWSTR::null())
-            .unwrap_or_default();
-        let real = real_taskbar().unwrap_or_default();
-        with_local(|l| l.real_tray = real);
-        let mut want = RECT::default();
-        let mut have = RECT::default();
-        if !real.is_invalid() {
-            let _ = GetWindowRect(real, &mut want);
-        }
+        let _ = GetWindowRect(real, &mut want);
         let _ = GetWindowRect(ours, &mut have);
-        let moved = !real.is_invalid() && want != have;
-        if first != ours || moved {
-            let flags = if moved {
-                SWP_NOACTIVATE
-            } else {
-                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE
-            };
-            let _ = SetWindowPos(
-                ours,
-                HWND_TOPMOST,
-                want.left,
-                want.top,
-                want.right - want.left,
-                want.bottom - want.top,
-                flags,
-            );
-        }
+    }
+    let mut flags = SWP_NOACTIVATE;
+    if want == have {
+        flags |= SWP_NOMOVE | SWP_NOSIZE;
+    }
+    if !must_climb(&windows, ours, real) {
+        flags |= SWP_NOZORDER;
+    }
+    if flags != SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER {
+        let (w, h) = (want.right - want.left, want.bottom - want.top);
+        let _ = unsafe { SetWindowPos(ours, HWND_TOPMOST, want.left, want.top, w, h, flags) };
     }
 }
 
 fn forward(msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
-    let real = with_local(|l| l.real_tray)
-        .filter(|h| !h.is_invalid() && unsafe { IsWindow(*h).as_bool() })
-        .or_else(real_taskbar)?;
+    let ours = HWND(shared()?.tray_hwnd.load(Ordering::Acquire) as *mut _);
+    let windows = tray_windows();
+    let to = next_down(&windows, ours, explorers(&windows))?;
     let mut res = 0usize;
     let ok = unsafe {
-        SendMessageTimeoutW(real, msg, wparam, lparam, SMTO_ABORTIFHUNG, 3000, Some(&mut res))
+        SendMessageTimeoutW(to, msg, wparam, lparam, SMTO_ABORTIFHUNG, 3000, Some(&mut res))
     };
     (ok.0 != 0).then_some(res as isize)
 }
@@ -1431,7 +1457,7 @@ unsafe fn flyout_shown(hwnd: HWND) {
     let (w, h) = (rc.right - rc.left, rc.bottom - rc.top);
     let corner = rc.right >= m.right - 96 && rc.bottom >= m.bottom - 220;
     let panel = w > 40 && h > 40 && w < (m.right - m.left) / 2 && h < (m.bottom - m.top) * 4 / 5;
-    if !corner || !panel {
+    if !corner || !panel || is_dock_window(hwnd) {
         return;
     }
     let x = (anchor.0 - w / 2).clamp(m.left + 8, (m.right - w - 8).max(m.left));
@@ -1759,5 +1785,101 @@ fn zalo_banner(hwnd: HWND, texts: &[String], sig: u64) {
             *z = Some((banner, hwnd.0 as isize));
         }
         sh.changed(CHANGED_ZALO);
+    }
+}
+
+#[cfg(test)]
+mod tray_order_tests {
+    use super::*;
+
+    const OURS: u8 = 1;
+    const DOCK: u8 = 2;
+    const EXPLORER: u8 = 3;
+
+    #[test]
+    fn climbs_past_explorer_but_not_past_another_host() {
+        assert!(must_climb(&[EXPLORER, OURS], OURS, EXPLORER));
+        assert!(must_climb(&[DOCK, EXPLORER, OURS], OURS, EXPLORER));
+        assert!(must_climb(&[EXPLORER, DOCK, OURS], OURS, EXPLORER));
+        assert!(!must_climb(&[OURS, EXPLORER], OURS, EXPLORER));
+        assert!(!must_climb(&[OURS, DOCK, EXPLORER], OURS, EXPLORER));
+        assert!(!must_climb(&[DOCK, OURS, EXPLORER], OURS, EXPLORER));
+    }
+
+    #[test]
+    fn hands_down_and_never_back_up() {
+        let down = |windows: &[u8]| next_down(windows, OURS, Some(EXPLORER));
+        assert_eq!(down(&[OURS, EXPLORER]), Some(EXPLORER));
+        assert_eq!(down(&[OURS, DOCK, EXPLORER]), Some(DOCK));
+        assert_eq!(down(&[DOCK, OURS, EXPLORER]), Some(EXPLORER));
+        // Lowered under the taskbar while the app asks it something itself.
+        assert_eq!(down(&[DOCK, EXPLORER, OURS]), Some(EXPLORER));
+        assert_eq!(next_down(&[DOCK, OURS], OURS, None), None);
+    }
+
+    #[test]
+    fn two_hosts_that_both_climb_come_to_rest() {
+        // The other one always wants to be first, as the dock does; the taskbar begins on top.
+        let mut windows = vec![EXPLORER, OURS, DOCK];
+        let to_top = |windows: &mut Vec<u8>, who| {
+            windows.retain(|h| *h != who);
+            windows.insert(0, who);
+        };
+        let mut moves = 0;
+        for _ in 0..20 {
+            if must_climb(&windows, OURS, EXPLORER) {
+                to_top(&mut windows, OURS);
+                moves += 1;
+            }
+            if windows[0] != DOCK {
+                to_top(&mut windows, DOCK);
+                moves += 1;
+            }
+        }
+        assert_eq!((windows, moves), (vec![DOCK, OURS, EXPLORER], 2));
+    }
+}
+
+#[cfg(test)]
+mod dock_window_tests {
+    use super::*;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, WINDOW_EX_STYLE, WNDCLASSW, WS_POPUP,
+    };
+
+    unsafe extern "system" fn plain(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+        DefWindowProcW(h, m, w, l)
+    }
+
+    /// A hidden window of the class (registered first unless it is one of Windows' own).
+    fn window(class: PCWSTR, register: bool) -> HWND {
+        unsafe {
+            if register {
+                let wc = WNDCLASSW { lpfnWndProc: Some(plain), lpszClassName: class, ..Default::default() };
+                assert_ne!(RegisterClassW(&wc), 0);
+            }
+            CreateWindowExW(WINDOW_EX_STYLE(0), class, w!(""), WS_POPUP, 0, 0, 0, 0, None, None, None, None).unwrap()
+        }
+    }
+
+    #[test]
+    fn knows_the_docks_windows_by_class_and_by_process() {
+        let helper = window(w!("Static"), false);
+        let lookalike = window(w!("MyTaskbarDock"), true);
+        assert!(!is_dock_window(HWND::default()));
+        assert!(!is_dock_window(helper));
+        assert!(!is_dock_window(lookalike));
+
+        let glass = window(w!("TaskbarDockGlass.Test"), true);
+        assert!(is_dock_window(glass), "by its class");
+        assert!(!is_dock_window(helper), "only the host marks the process");
+
+        let host = window(w!("TaskbarDockHost.Test"), true);
+        assert!(is_dock_window(helper), "by the host's process");
+        unsafe {
+            for h in [helper, lookalike, glass, host] {
+                let _ = DestroyWindow(h);
+            }
+        }
     }
 }

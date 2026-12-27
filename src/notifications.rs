@@ -1214,7 +1214,7 @@ pub fn activate_notification_target(n: NotifBanner) {
                     let copied = GetWindowTextW(hwnd, &mut buf);
                     if copied > 0 {
                         let t = String::from_utf16_lossy(&buf[..copied as usize]);
-                        if contains_ascii_ci(&t, &ctx.needle) {
+                        if contains_ascii_ci(&t, &ctx.needle) && !crate::shell_win::is_dock_window(hwnd) {
                             ctx.found = Some(hwnd);
                             return BOOL(0);
                         }
@@ -2063,7 +2063,10 @@ pub fn activate_media_target(
                 if ctx.app_lower.chars().count() >= 3 && wtitle.contains(&ctx.app_lower) {
                     score += 65;
                 }
-                if score >= 65 && ctx.best.as_ref().map(|b| score > b.1).unwrap_or(true) {
+                if score >= 65
+                    && ctx.best.as_ref().map(|b| score > b.1).unwrap_or(true)
+                    && !crate::shell_win::is_dock_window(hwnd)
+                {
                     ctx.best = Some((hwnd, score));
                 }
                 BOOL(1)

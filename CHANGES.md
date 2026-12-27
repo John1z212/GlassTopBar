@@ -1,8 +1,19 @@
 # What is different from the original
 
-GlassTopBar is a modified version of [Rustamic (Dynamic Rust)](https://github.com/AndrewQng/DynamicRust) by AndrewNg (AndrewQng), under GPL-3.0-only. It starts from v1.6.1 (commit `86d4586`, 8 December 2026) and was changed between 8 and 25 December 2026. Later versions of the original are not included.
+GlassTopBar is a modified version of [Rustamic (Dynamic Rust)](https://github.com/AndrewQng/DynamicRust) by AndrewNg (AndrewQng), under GPL-3.0-only. It starts from v1.6.1 (commit `86d4586`, 8 December 2026) and was changed between 8 and 27 December 2026. Later versions of the original are not included.
 
 The original commits are still in the history of this repository, so `git diff 86d4586` shows every line that changed.
+
+## 1.3.4, 27 December 2026
+
+Changed:
+
+- The bar stays below the windows that have to cover it: the Snipping Tool's capture screen, Kaspersky's windows and alerts, the Magnifier, the On-Screen Keyboard, Task Manager when it is set to always on top, and the PowerToys capture and measuring tools. It still stays above everything else.
+- Windows of its companion dock app are left alone: they no longer count as the active window, as a full-screen app or as a tray panel to move under the pointer.
+
+Fixed:
+
+- With another app that also shows the tray icons, such as a dock, the two no longer push each other out of first place over and over. GlassTopBar only goes above Windows' own taskbar, and passes on what it receives to the next one.
 
 ## 1.3.3, 25 December 2026
 

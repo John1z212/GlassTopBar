@@ -257,6 +257,9 @@ fn detect_youtube_window_fallback() -> Option<MediaInfo> {
             return BOOL(1);
         }
         let title = String::from_utf16_lossy(&ctx.buf[..copied as usize]);
+        if title.contains(" - YouTube") && crate::shell_win::is_dock_window(hwnd) {
+            return BOOL(1);
+        }
         if let Some(pos) = title.find(" - YouTube Music") {
             let song = title[..pos].trim().to_string();
             if !song.is_empty() {

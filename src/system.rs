@@ -741,7 +741,7 @@ pub fn is_fullscreen_app_active(self_hwnd: HWND) -> bool {
             && rc.top <= mon.top + 2
             && rc.right >= mon.right - 2
             && rc.bottom >= mon.bottom - 2;
-        if !covers_mon {
+        if !covers_mon || crate::shell_win::is_dock_window(fg) {
             return false;
         }
 
