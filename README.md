@@ -145,7 +145,7 @@ This table compares GlassTopBar with Rustamic v1.6.1, the version it started fro
 | System Monitor | No | Yes |
 | Glass styles | 4 | 8, one in any colour |
 | Saved looks | No | Yes, can be shared as a code |
-| Settings | In `%APPDATA%` | In a folder next to the app |
+| Settings | In `%APPDATA%` | In a folder next to the app, with a spare in `%APPDATA%` |
 | Size | about 1.2 MB | about 2 MB |
 | Systems | Windows, macOS, Linux | Windows only |
 
@@ -173,11 +173,11 @@ You can also [build it yourself](#building-it).
 
 ### Your settings
 
-Everything you set is in the `data` folder next to the app: settings, looks, reminders and saved lyrics.
+Everything you set is in the `data` folder next to the app: settings, looks, reminders and saved lyrics. Each time you change something, a spare copy of the settings, looks and reminders also goes to `%APPDATA%\GlassTopBar`. If `data` is lost, the app starts again from that copy.
 
 - **Update:** quit the app and replace the `.exe`.
 - **Move to another PC:** copy the whole folder.
-- **Start over:** quit the app and delete `data`.
+- **Start over:** quit the app and delete both `data` and `%APPDATA%\GlassTopBar`.
 
 If the app's folder can't be written to, `%APPDATA%\GlassTopBar` is used instead.
 
@@ -185,7 +185,7 @@ If the app's folder can't be written to, `%APPDATA%\GlassTopBar` is used instead
 
 1. Turn off **Start with Windows** in Settings if you had it on.
 2. Right-click the tray icon and choose **Quit**. This also gives you back Windows' own notification banners.
-3. Delete the folder.
+3. Delete the folder, and `%APPDATA%\GlassTopBar`.
 
 ## FAQ
 

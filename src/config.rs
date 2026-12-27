@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 /// A media app the user hid from the island (its session id and the name it was shown with).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -312,7 +312,8 @@ fn config_file_path() -> &'static Path {
 /// Folder holding everything the app keeps (config, reminders, lyrics cache).
 /// On Windows it is portable: a `data` folder next to the app, so copying the whole app folder
 /// to another PC (or moving it) keeps every setting. A development build in
-/// `<crate>/target/<profile>/` uses `<crate>/data`, so `cargo clean` never wipes it. When that
+/// `<crate>/target/<profile>/` uses `<crate>/data`, so `cargo clean` never wipes it. The settings
+/// and reminders are also kept in `%APPDATA%` (`keep_spare`), for when it is lost. When that
 /// folder can't be written (e.g. under Program Files) it falls back to `%APPDATA%\GlassTopBar`.
 pub fn data_dir() -> &'static Path {
     static DIR: OnceLock<PathBuf> = OnceLock::new();
@@ -359,22 +360,58 @@ fn build_data_dir() -> PathBuf {
     if !writable {
         return legacy;
     }
-    // First portable run: bring the settings (and cached lyrics) over from %APPDATA%.
-    if !dir.join("config.json").is_file() {
-        let _ = fs::copy(legacy.join("config.json"), dir.join("config.json"));
-        let cache = legacy.join("lyrics_cache");
-        if let Ok(entries) = fs::read_dir(&cache) {
-            let to = dir.join("lyrics_cache");
-            if fs::create_dir_all(&to).is_ok() {
-                for e in entries.flatten() {
-                    if e.path().is_file() {
-                        let _ = fs::copy(e.path(), to.join(e.file_name()));
-                    }
+    bring_over(&legacy, &dir);
+    dir
+}
+
+/// First portable run: the settings, reminders and cached lyrics from `%APPDATA%`. Nothing that is
+/// in `dir` is replaced.
+fn bring_over(from: &Path, dir: &Path) {
+    if dir.join("config.json").is_file() {
+        return;
+    }
+    let _ = fs::copy(from.join("config.json"), dir.join("config.json"));
+    if !dir.join("reminders.json").is_file() {
+        let _ = fs::copy(from.join("reminders.json"), dir.join("reminders.json"));
+    }
+    if let Ok(entries) = fs::read_dir(from.join("lyrics_cache")) {
+        let to = dir.join("lyrics_cache");
+        if fs::create_dir_all(&to).is_ok() {
+            for e in entries.flatten() {
+                if e.path().is_file() {
+                    let _ = fs::copy(e.path(), to.join(e.file_name()));
                 }
             }
         }
     }
-    dir
+}
+
+/// Keeps a spare of a file of the data folder in `%APPDATA%`, in the background. What is read is
+/// the file as it is by then, so of several saves in a row the last one stays.
+pub fn keep_spare(name: &'static str) {
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    let (from, to) = (data_dir().join(name), legacy_data_dir().join(name));
+    if from == to {
+        return;
+    }
+    let _ = std::thread::Builder::new().name("spare".to_string()).spawn(move || {
+        let _one = ONE_AT_A_TIME.lock();
+        let _ = copy_if_changed(&from, &to);
+    });
+}
+
+fn copy_if_changed(from: &Path, to: &Path) -> std::io::Result<()> {
+    let new = fs::read(from)?;
+    if fs::read(to).is_ok_and(|old| old == new) {
+        return Ok(());
+    }
+    if let Some(dir) = to.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let tmp = to.with_extension(format!("json.{}.tmp", std::process::id()));
+    fs::write(&tmp, new).and_then(|()| fs::rename(&tmp, to)).inspect_err(|_| {
+        let _ = fs::remove_file(&tmp);
+    })
 }
 
 fn build_config_file_path() -> PathBuf {
@@ -475,6 +512,7 @@ pub fn save_config(cfg: &AppConfig) -> Result<(), String> {
             e.to_string()
         })?;
     }
+    keep_spare("config.json");
     Ok(())
 }
 
@@ -540,6 +578,50 @@ mod tests {
         let flat = dir.join("App");
         assert_eq!(portable_root(&flat), flat);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_are_kept_in_both_places() {
+        let root = std::env::temp_dir().join(format!("glass-both-{}", std::process::id()));
+        let (data, spare) = (root.join("data"), root.join("roaming").join("App"));
+        fs::create_dir_all(&data).unwrap();
+        let read = |p: PathBuf| fs::read_to_string(p).unwrap_or_default();
+        for name in ["config.json", "reminders.json"] {
+            for text in ["one", "two"] {
+                fs::write(data.join(name), text).unwrap();
+                copy_if_changed(&data.join(name), &spare.join(name)).unwrap();
+                assert_eq!(read(spare.join(name)), text);
+            }
+        }
+        assert_eq!(fs::read_dir(&spare).unwrap().count(), 2, "nothing else is left there");
+
+        // The same again writes nothing.
+        let written = || fs::metadata(spare.join("config.json")).unwrap().modified().unwrap();
+        let before = written();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        copy_if_changed(&data.join("config.json"), &spare.join("config.json")).unwrap();
+        assert_eq!(written(), before);
+
+        // Settings that are there are not replaced, not even in part.
+        fs::write(data.join("config.json"), "mine").unwrap();
+        fs::remove_file(data.join("reminders.json")).unwrap();
+        bring_over(&spare, &data);
+        assert_eq!(read(data.join("config.json")), "mine");
+        assert!(!data.join("reminders.json").exists());
+
+        // Lost here: the spare stays, and is what a new folder begins with.
+        fs::remove_file(data.join("config.json")).unwrap();
+        assert!(copy_if_changed(&data.join("config.json"), &spare.join("config.json")).is_err());
+        bring_over(&spare, &data);
+        assert_eq!(read(data.join("config.json")), "two");
+        assert_eq!(read(data.join("reminders.json")), "two");
+
+        // Only the settings are gone: the reminders are the user's newest.
+        fs::remove_file(data.join("config.json")).unwrap();
+        fs::write(data.join("reminders.json"), "newer").unwrap();
+        bring_over(&spare, &data);
+        assert_eq!(read(data.join("reminders.json")), "newer");
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

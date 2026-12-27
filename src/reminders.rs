@@ -523,6 +523,7 @@ pub fn save(list: &[Reminder]) {
             let _ = std::fs::remove_file(&path);
             let _ = std::fs::rename(&tmp, &path);
         }
+        crate::config::keep_spare("reminders.json");
     }
 }
 

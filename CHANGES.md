@@ -6,12 +6,17 @@ The original commits are still in the history of this repository, so `git diff 8
 
 ## 1.3.6, 28 December 2026
 
+New:
+
+- A spare copy of the settings, looks and reminders is kept in `%APPDATA%\GlassTopBar`, written each time one of them changes. If the `data` folder is lost, the app starts again from it. To start over, delete both.
+
 Fixed:
 
 - Zalo's own message popup no longer flashes up before the bar shows the message.
 - When many Zalo messages came quickly, the last popup could stay on screen: it gets wider with every message, and the bar no longer knew it. The width does not matter any more.
 - An incoming Zalo call keeps its own popup, with its buttons.
 - While Zalo is busy, for example as its window opens, its popup stays out of sight and the tray icons no longer wait for it.
+- If the computer goes off while the bar has Windows' banners off, and the bar's notifications are then turned off, Windows' banners come back at the next start.
 
 ## 1.3.5, 27 December 2026
 
