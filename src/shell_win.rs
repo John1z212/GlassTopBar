@@ -45,6 +45,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::notifications::NotifBanner;
+use crate::popup_veil;
 use crate::widgets::{ActiveWindow, TrayItem};
 
 /// What changed since the UI last looked (bits of `ShellCtrl::take_changes`).
@@ -142,8 +143,8 @@ struct Shared {
     pending: AtomicU32,
     active: Mutex<Option<ActiveWindow>>,
     icons: Mutex<Vec<Icon>>,
-    /// The latest Zalo message and the popup window it came from.
-    zalo: Mutex<Option<(NotifBanner, isize)>>,
+    /// The latest Zalo message.
+    zalo: Mutex<Option<NotifBanner>>,
     thread_id: AtomicU32,
     tray_hwnd: AtomicIsize,
     icon_seq: AtomicU64,
@@ -250,7 +251,7 @@ impl ShellCtrl {
         items
     }
 
-    pub fn take_zalo(&self) -> Option<(NotifBanner, isize)> {
+    pub fn take_zalo(&self) -> Option<NotifBanner> {
         shared().and_then(|s| s.zalo.lock().ok().and_then(|mut z| z.take()))
     }
 
@@ -467,6 +468,8 @@ fn thread_main() {
             let _ = SetTimer(tray, TIMER_ANNOUNCE_AGAIN, 8000, None);
         }
     }
+    // What a run that was ended with its watchdog left out of sight.
+    popup_veil::give_back_all(0);
     zalo_refresh();
 
     let mut msg = MSG::default();
@@ -490,6 +493,7 @@ fn thread_main() {
                 let _ = CloseHandle(l.zalo_proc);
             }
         });
+        popup_veil::give_back_all(GetCurrentProcessId());
         sh.tray_hwnd.store(0, Ordering::Release);
         if !tray.is_invalid() {
             let _ = DestroyWindow(tray);
@@ -1620,31 +1624,22 @@ fn zalo_refresh() {
     });
 }
 
-/// A small always-on-top Zalo window that isn't its main window: a message popup (probably).
-fn zalo_window_shown(hwnd: HWND) {
+/// A Zalo window came up: if it is a message popup, it goes out of sight before Windows draws
+/// it, and is read in a moment.
+pub fn zalo_window_shown(hwnd: HWND) {
     unsafe {
-        if GetAncestor(hwnd, GA_ROOT) != hwnd || !IsWindowVisible(hwnd).as_bool() {
-            return;
-        }
-        if class_of(hwnd) != "Chrome_WidgetWin_1" {
-            return;
-        }
-        let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
-        if ex & WS_EX_TOPMOST.0 == 0 {
-            return;
-        }
-        let mut rc = RECT::default();
-        let _ = GetWindowRect(hwnd, &mut rc);
-        let dpi = windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd).max(96) as i32;
-        let (w, h) = ((rc.right - rc.left) * 96 / dpi, (rc.bottom - rc.top) * 96 / dpi);
-        if !(120..=560).contains(&w) || !(40..=340).contains(&h) {
+        if !IsWindowVisible(hwnd).as_bool()
+            || class_of(hwnd) != "Chrome_WidgetWin_1"
+            || with_local(|l| l.zalo_main == hwnd).unwrap_or(false)
+            || !popup_veil::looks_like_message(hwnd)
+        {
             return;
         }
     }
+    if popup_veil::is_on() {
+        popup_veil::hide(hwnd);
+    }
     let tray = with_local(|l| {
-        if l.zalo_main == hwnd {
-            return HWND::default();
-        }
         l.zalo_pending.retain(|(h, _, _)| *h != hwnd);
         l.zalo_pending.push((hwnd, Instant::now() + Duration::from_millis(120), 0));
         l.tray
@@ -1674,7 +1669,11 @@ fn zalo_read_due() {
         if watching && unsafe { !IsWindowVisible(hwnd).as_bool() } {
             continue;
         }
-        let texts = popup_texts(hwnd);
+        let (texts, call) = popup_texts(hwnd);
+        if call {
+            popup_veil::give_back(hwnd);
+            continue;
+        }
         let sig = texts_sig(&texts);
         let same = with_local(|l| l.zalo_seen.get(&(hwnd.0 as isize)) == Some(&sig)).unwrap_or(false);
         // Just shown, it can still report the last message for a moment; the same text after the
@@ -1686,8 +1685,18 @@ fn zalo_read_due() {
             });
             continue;
         }
-        if !texts.is_empty() && !(watching && same) {
-            zalo_banner(hwnd, &texts, sig);
+        if texts.is_empty() {
+            if !watching {
+                // Nothing to show in its place.
+                popup_veil::give_back(hwnd);
+            }
+        } else {
+            if popup_veil::is_on() {
+                popup_veil::hide(hwnd);
+            }
+            if !(watching && same) {
+                zalo_banner(hwnd, &texts, sig);
+            }
         }
         // Messages that come while the popup is up only change its text: look again until it goes.
         if unsafe { IsWindowVisible(hwnd).as_bool() } {
@@ -1705,33 +1714,35 @@ fn zalo_read_due() {
     }
 }
 
-/// The text lines a popup shows (through UI Automation, which Chromium answers).
-fn popup_texts(hwnd: HWND) -> Vec<String> {
+/// The text lines a popup shows (through UI Automation, which Chromium answers), and whether it
+/// is about a call.
+fn popup_texts(hwnd: HWND) -> (Vec<String>, bool) {
     use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
     use windows::Win32::UI::Accessibility::{
         CUIAutomation, IUIAutomation, TreeScope_Descendants, UIA_TextControlTypeId,
     };
-    let mut out: Vec<String> = Vec::new();
+    let (mut out, mut controls): (Vec<String>, Vec<String>) = Default::default();
     unsafe {
         let Ok(uia) = CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER) else {
-            return out;
+            return (out, false);
         };
         let Ok(root) = uia.ElementFromHandle(hwnd) else {
-            return out;
+            return (out, false);
         };
         let Ok(cond) = uia.CreateTrueCondition() else {
-            return out;
+            return (out, false);
         };
         let Ok(all) = root.FindAll(TreeScope_Descendants, &cond) else {
-            return out;
+            return (out, false);
         };
         let n = all.Length().unwrap_or(0).min(80);
         for i in 0..n {
             let Ok(el) = all.GetElement(i) else { continue };
+            let Ok(name) = el.CurrentName() else { continue };
             if el.CurrentControlType().ok() != Some(UIA_TextControlTypeId) {
+                controls.push(name.to_string());
                 continue;
             }
-            let Ok(name) = el.CurrentName() else { continue };
             let t = name.to_string().trim().to_string();
             if !t.is_empty() && !out.contains(&t) {
                 out.push(t);
@@ -1739,7 +1750,7 @@ fn popup_texts(hwnd: HWND) -> Vec<String> {
         }
     }
     out.retain(|t| !t.eq_ignore_ascii_case("zalo"));
-    out
+    (out, popup_veil::is_call(&controls))
 }
 
 fn texts_sig(texts: &[String]) -> u64 {
@@ -1782,7 +1793,7 @@ fn zalo_banner(hwnd: HWND, texts: &[String], sig: u64) {
     };
     if let Some(sh) = shared() {
         if let Ok(mut z) = sh.zalo.lock() {
-            *z = Some((banner, hwnd.0 as isize));
+            *z = Some(banner);
         }
         sh.changed(CHANGED_ZALO);
     }

@@ -54,7 +54,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     KillTimer, LoadCursorW, LoadIconW, MsgWaitForMultipleObjectsEx,
     PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
     SetForegroundWindow, SetTimer, SetWindowDisplayAffinity, SetWindowLongW, SetWindowPos,
-    ShowWindow, ShowWindowAsync, TranslateMessage, CS_HREDRAW, CS_VREDRAW, EVENT_SYSTEM_FOREGROUND,
+    ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, EVENT_SYSTEM_FOREGROUND,
     GWL_EXSTYLE, HWND_TOPMOST, IDC_ARROW,
     MSG, MWMO_INPUTAVAILABLE, PBT_APMPOWERSTATUSCHANGE, PBT_POWERSETTINGCHANGE, PM_REMOVE, QS_ALLINPUT, SM_CXSCREEN,
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSENDCHANGING,
@@ -471,6 +471,7 @@ fn sync_timers(ctx: &mut AppContext) {
     if ctx.ui.on_screen != on_screen {
         ctx.ui.set_on_screen(on_screen);
     }
+    crate::popup_veil::set_on(on_screen && ctx.ui.config.show_notifications);
     let want_sys = ctx.ui.wants_live_sys_stats();
     let prev_sys = ctx.sys_ctrl.active_flag.swap(want_sys, Ordering::Relaxed);
     if want_sys && !prev_sys {
@@ -1651,18 +1652,12 @@ unsafe extern "system" fn wnd_proc(
                     ctx.ui.tray_menu_done();
                 }
                 if changed & crate::shell_win::CHANGED_ZALO != 0 {
-                    if let Some((mut b, popup)) = ctx.shell_ctrl.take_zalo() {
+                    if let Some(mut b) = ctx.shell_ctrl.take_zalo() {
                         b.body = i18n::tr(i18n::Lang::from_code(&ctx.ui.config.language))
                             .new_message
                             .to_string();
                         if ctx.ui.config.show_notifications {
                             ctx.ui.on_notification(b);
-                            // Shown here, so Zalo's own popup goes (it stays when the island is hidden).
-                            if ctx.visible && !ctx.hidden_by_fullscreen {
-                                unsafe {
-                                    let _ = ShowWindowAsync(HWND(popup as *mut _), SW_HIDE);
-                                }
-                            }
                         }
                     }
                 }

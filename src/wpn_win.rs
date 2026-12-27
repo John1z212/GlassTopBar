@@ -307,6 +307,7 @@ pub fn run_banner_watchdog(pid: u32) {
             let _ = CloseHandle(h);
         }
     }
+    crate::popup_veil::give_back_all(pid);
     if let Some((owner, entries)) = read_journal() {
         if owner == pid && (entries.is_empty() || restore(&entries)) {
             let _ = std::fs::remove_file(journal_path());

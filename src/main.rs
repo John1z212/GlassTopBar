@@ -22,6 +22,7 @@ mod perf;
 mod reminders;
 mod renderer;
 mod shell_win;
+mod popup_veil;
 mod system;
 mod textedit;
 mod topbar;

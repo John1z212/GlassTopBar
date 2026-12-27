@@ -1,8 +1,16 @@
 # What is different from the original
 
-GlassTopBar is a modified version of [Rustamic (Dynamic Rust)](https://github.com/AndrewQng/DynamicRust) by AndrewNg (AndrewQng), under GPL-3.0-only. It starts from v1.6.1 (commit `86d4586`, 8 December 2026) and was changed between 8 and 27 December 2026. Later versions of the original are not included.
+GlassTopBar is a modified version of [Rustamic (Dynamic Rust)](https://github.com/AndrewQng/DynamicRust) by AndrewNg (AndrewQng), under GPL-3.0-only. It starts from v1.6.1 (commit `86d4586`, 8 December 2026) and was changed between 8 and 28 December 2026. Later versions of the original are not included.
 
 The original commits are still in the history of this repository, so `git diff 86d4586` shows every line that changed.
+
+## 1.3.6, 28 December 2026
+
+Fixed:
+
+- Zalo's own message popup no longer flashes up before the bar shows the message.
+- When many Zalo messages came quickly, the last popup could stay on screen: it gets wider with every message, and the bar no longer knew it. The width does not matter any more.
+- An incoming Zalo call keeps its own popup, with its buttons.
 
 ## 1.3.5, 27 December 2026
 

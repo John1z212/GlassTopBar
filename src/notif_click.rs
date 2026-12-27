@@ -1,6 +1,6 @@
 // Rustamic: what a click on a notification does, the same as clicking it in Windows.
 //
-// - Zalo: its own popup (hidden while the island shows the message) is clicked, which opens
+// - Zalo: its own popup (out of sight while the island shows the message) is clicked, which opens
 //   that conversation.
 // - A toast that carries a link (a Snipping Tool capture): the link is opened.
 // - A toast whose app registered an activator: the app gets the toast's launch arguments.
