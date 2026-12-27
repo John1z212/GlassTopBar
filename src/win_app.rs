@@ -17,13 +17,13 @@ use crate::tray::{TrayIcon, CMD_OPEN_STUDIO, CMD_QUIT, CMD_TOGGLE_VISIBLE};
 use crate::ui::{
     RectF, SystemHudKind, UiEffect, UiState, BAR_SIZE_MAX, BAR_SIZE_MIN, CANVAS_H, CANVAS_W,
 };
-use windows::core::{w, PCWSTR};
+use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, GetLastError, BOOL, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT, POINT,
     RECT, WAIT_OBJECT_0, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
-    DwmExtendFrameIntoClientArea, DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_CLOAKED,
+    DwmExtendFrameIntoClientArea, DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXCLUDED_FROM_PEEK,
     DWMWA_USE_HOSTBACKDROPBRUSH,
 };
 use windows::Win32::Graphics::Gdi::{
@@ -33,7 +33,7 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetLocalTime;
-use windows::Win32::System::Threading::{CreateMutexW, INFINITE};
+use windows::Win32::System::Threading::{GetCurrentProcessId, CreateMutexW, INFINITE};
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::{
@@ -50,7 +50,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows, FindWindowExW, FindWindowW,
-    GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowLongW, GetWindowRect, IsWindowVisible,
+    GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, MessageBoxW, MB_ICONERROR, MB_OK, MB_SETFOREGROUND, IsWindowVisible,
     KillTimer, LoadCursorW, LoadIconW, MsgWaitForMultipleObjectsEx,
     PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
     SetForegroundWindow, SetTimer, SetWindowDisplayAffinity, SetWindowLongW, SetWindowPos,
@@ -157,6 +157,14 @@ fn extend_dwm_glass_frame(hwnd: HWND) {
             &use_host_backdrop as *const _ as *const _,
             std::mem::size_of::<BOOL>() as u32,
         );
+        // Stays in sight while Windows peeks at one window and hides the others.
+        let excluded = BOOL(1);
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_EXCLUDED_FROM_PEEK,
+            &excluded as *const _ as *const _,
+            std::mem::size_of::<BOOL>() as u32,
+        );
         let margins = MARGINS {
             cxLeftWidth: -1,
             cxRightWidth: -1,
@@ -202,13 +210,15 @@ const ABOVE_BAR: [&str; 11] = [
 const ABOVE_BAR_IN_FRONT: [&str; 2] = ["avpui.exe", "ksdeui.exe"];
 
 /// The window the bar goes right below, or `HWND_TOPMOST` to go above every other one. `topmost`:
-/// the visible always-on-top windows of other programs, the topmost first. `front`: the window in
+/// the visible always-on-top windows of other programs, the topmost first. `overlays`: how many of
+/// them from the top are click-through overlays, such as a drawn cursor. `front`: the window in
 /// front when it is an ordinary one.
-fn seat(topmost: &[(HWND, String)], front: Option<&(HWND, String)>) -> HWND {
+fn seat(topmost: &[(HWND, String)], overlays: usize, front: Option<&(HWND, String)>) -> HWND {
     if let Some((h, _)) = front.filter(|(_, exe)| ABOVE_BAR_IN_FRONT.contains(&exe.as_str())) {
         return *h;
     }
-    topmost.iter().rev().find(|(_, exe)| ABOVE_BAR.contains(&exe.as_str())).map_or(HWND_TOPMOST, |w| w.0)
+    let listed = topmost.iter().rposition(|(_, exe)| ABOVE_BAR.contains(&exe.as_str()));
+    listed.max(overlays.checked_sub(1)).map_or(HWND_TOPMOST, |i| topmost[i].0)
 }
 
 fn is_topmost(hwnd: HWND) -> bool {
@@ -226,6 +236,11 @@ fn ordinary_front() -> Option<(HWND, String)> {
 
 /// `seat` for the windows on the screen now.
 fn seat_now() -> HWND {
+    #[derive(Default)]
+    struct Found {
+        topmost: Vec<(HWND, String)>,
+        overlays: usize,
+    }
     unsafe extern "system" fn each(h: HWND, lp: LPARAM) -> BOOL {
         if !is_topmost(h) {
             // The always-on-top windows come first.
@@ -234,20 +249,31 @@ fn seat_now() -> HWND {
         let mut cloaked = 0i32;
         let _ = DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut cloaked as *mut i32 as *mut _, 4);
         if IsWindowVisible(h).as_bool() && cloaked == 0 {
-            if let Some(exe) = window_exe_name(h) {
-                (*(lp.0 as *mut Vec<(HWND, String)>)).push((h, exe));
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(h, Some(&mut pid));
+            // The dock at the other edge doesn't count, nor does the bar itself.
+            if pid == GetCurrentProcessId() || crate::shell_win::class_starts_with(h, "TaskbarDock") {
+                return BOOL(1);
             }
+            let f = &mut *(lp.0 as *mut Found);
+            let click_through = WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0;
+            if f.overlays == f.topmost.len()
+                && GetWindowLongW(h, GWL_EXSTYLE) as u32 & click_through == click_through
+            {
+                f.overlays += 1;
+            }
+            f.topmost.push((h, window_exe_name(h).unwrap_or_default()));
         }
         BOOL(1)
     }
-    let mut topmost: Vec<(HWND, String)> = Vec::new();
+    let mut found = Found::default();
     unsafe {
-        let _ = EnumWindows(Some(each), LPARAM(&mut topmost as *mut _ as isize));
+        let _ = EnumWindows(Some(each), LPARAM(&mut found as *mut Found as isize));
     }
-    seat(&topmost, ordinary_front().as_ref())
+    seat(&found.topmost, found.overlays, ordinary_front().as_ref())
 }
 
-/// Puts the window above every other one but those of `ABOVE_BAR`, without activating it.
+/// Puts the window above every other one but those `seat` leaves on top, without activating it.
 fn raise_topmost(hwnd: HWND) {
     raise_with(hwnd, SET_WINDOW_POS_FLAGS(0));
 }
@@ -1994,6 +2020,17 @@ fn sync_autostart(cfg: &mut AppConfig) {
     });
 }
 
+/// Tells the user why there is no bar (the app has no console) and exits.
+fn fail_to_start(cfg: &config::AppConfig, error: &str) -> ! {
+    let lang = i18n::Lang::from_code(&cfg.language);
+    let text = HSTRING::from(i18n::start_failed(lang, error));
+    let title = HSTRING::from(i18n::tr(lang).app_name);
+    unsafe {
+        MessageBoxW(None, &text, &title, MB_OK | MB_ICONERROR | MB_SETFOREGROUND);
+    }
+    std::process::exit(1);
+}
+
 pub fn run() {
     let class_name = w!("DynamicRustNativeIsland");
 
@@ -2058,7 +2095,7 @@ pub fn run() {
             hinstance,
             None,
         )
-        .expect("Failed to create Dynamic Rust native window")
+        .unwrap_or_else(|e| fail_to_start(&initial_cfg, &e.to_string()))
     };
 
     let dpi = unsafe {
@@ -2081,7 +2118,7 @@ pub fn run() {
     }
     let hw_profile = perf_state.profile(&initial_cfg);
     let mut renderer = NativeRenderer::new(hwnd, phys_w, phys_h, actual_dpi)
-        .expect("Failed to initialize Direct2D/DirectComposition GPU renderer");
+        .unwrap_or_else(|e| fail_to_start(&initial_cfg, &e));
 
     // Register Raw Input mouse + keyboard sinks -> ultra-low-latency hover, Ctrl click-through & Caps/NumLock HUDs!
     unsafe {
@@ -2630,28 +2667,39 @@ mod tests {
 
     #[test]
     fn the_bar_goes_above_ordinary_and_unlisted_topmost_windows() {
-        assert_eq!(seat(&[], None), HWND_TOPMOST);
+        assert_eq!(seat(&[], 0, None), HWND_TOPMOST);
         let others = [win(1, "game.exe"), win(2, "explorer.exe")];
-        assert_eq!(seat(&others, Some(&win(3, "chrome.exe"))), HWND_TOPMOST);
+        assert_eq!(seat(&others, 0, Some(&win(3, "chrome.exe"))), HWND_TOPMOST);
     }
 
     #[test]
     fn the_bar_stays_below_the_capture_overlay_and_antivirus_alerts() {
         for exe in ["snippingtool.exe", "avpui.exe", "ksdeui.exe"] {
-            assert_eq!(seat(&[win(1, exe), win(2, "game.exe")], None), win(1, "").0, "{exe}");
+            assert_eq!(seat(&[win(1, exe), win(2, "game.exe")], 0, None), win(1, "").0, "{exe}");
         }
         // Below the lowest of them, wherever it lies.
         let mixed = [win(1, "avpui.exe"), win(2, "game.exe"), win(3, "snippingtool.exe"), win(4, "x.exe")];
-        assert_eq!(seat(&mixed, None), win(3, "").0);
+        assert_eq!(seat(&mixed, 0, None), win(3, "").0);
+    }
+
+    #[test]
+    fn the_bar_stays_below_the_click_through_overlays_on_top() {
+        let windows = [win(1, "cursor.exe"), win(2, "fps.exe"), win(3, "game.exe")];
+        assert_eq!(seat(&windows, 1, None), win(1, "").0);
+        assert_eq!(seat(&windows, 2, None), win(2, "").0);
+        // Whichever lies lower: the last overlay or the capture screen.
+        let capture = [win(1, "cursor.exe"), win(2, "game.exe"), win(3, "snippingtool.exe")];
+        assert_eq!(seat(&capture, 1, None), win(3, "").0);
+        assert_eq!(seat(&[win(1, "snippingtool.exe"), win(2, "cursor.exe")], 2, None), win(2, "").0);
     }
 
     #[test]
     fn only_the_antivirus_window_in_front_covers_the_bar_when_it_is_an_ordinary_one() {
-        assert_eq!(seat(&[], Some(&win(5, "avpui.exe"))), win(5, "").0);
-        assert_eq!(seat(&[win(1, "snippingtool.exe")], Some(&win(5, "avpui.exe"))), win(5, "").0);
+        assert_eq!(seat(&[], 0, Some(&win(5, "avpui.exe"))), win(5, "").0);
+        assert_eq!(seat(&[win(1, "snippingtool.exe")], 0, Some(&win(5, "avpui.exe"))), win(5, "").0);
         // Snipping Tool's editor and Task Manager are ordinary app windows.
         for exe in ["snippingtool.exe", "taskmgr.exe"] {
-            assert_eq!(seat(&[], Some(&win(5, exe))), HWND_TOPMOST, "{exe}");
+            assert_eq!(seat(&[], 0, Some(&win(5, exe))), HWND_TOPMOST, "{exe}");
         }
     }
 }

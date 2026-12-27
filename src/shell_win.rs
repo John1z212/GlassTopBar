@@ -591,7 +591,7 @@ pub fn is_dock_window(hwnd: HWND) -> bool {
     f.found
 }
 
-fn class_starts_with(hwnd: HWND, prefix: &str) -> bool {
+pub fn class_starts_with(hwnd: HWND, prefix: &str) -> bool {
     let mut buf = [0u16; 64];
     let n = unsafe { GetClassNameW(hwnd, &mut buf) }.max(0) as usize;
     n >= prefix.len() && prefix.bytes().zip(buf).all(|(p, c)| c == p as u16)

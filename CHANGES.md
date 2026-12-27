@@ -4,6 +4,18 @@ GlassTopBar is a modified version of [Rustamic (Dynamic Rust)](https://github.co
 
 The original commits are still in the history of this repository, so `git diff 86d4586` shows every line that changed.
 
+## 1.3.5, 27 December 2026
+
+Changed:
+
+- The app no longer needs the Visual C++ runtime (`VCRUNTIME140.dll`), so it also starts on a freshly installed Windows.
+- If the window or the graphics can't be set up, a message says so. Before, the app closed without a word.
+
+Fixed:
+
+- The bar stays in sight while Windows peeks at one window and hides the others, for example from a preview on the taskbar.
+- The bar no longer comes up over click-through overlays that lie on top, such as an app that draws its own cursor.
+
 ## 1.3.4, 27 December 2026
 
 Changed:

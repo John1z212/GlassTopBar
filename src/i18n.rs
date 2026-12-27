@@ -913,6 +913,16 @@ pub fn tr(lang: Lang) -> &'static Strings {
     }
 }
 
+/// What the user reads when the app can't open its window or use the graphics card.
+pub fn start_failed(lang: Lang, error: &str) -> String {
+    let app = tr(lang).app_name;
+    match lang {
+        Lang::En => format!("{app} could not start. Restart the PC or update the graphics driver, then try again.\n\n{error}"),
+        Lang::Vi => format!("{app} không khởi động được. Hãy khởi động lại máy hoặc cập nhật driver đồ hoạ rồi thử lại.\n\n{error}"),
+        Lang::Zh => format!("{app} 无法启动。请重启电脑或更新显卡驱动，然后重试。\n\n{error}"),
+    }
+}
+
 pub fn target_fps_sub(lang: Lang, configured: u32, detected: u32) -> String {
     if configured == 0 {
         match lang {

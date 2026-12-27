@@ -192,6 +192,9 @@ If the app's folder can't be written to, `%APPDATA%\GlassTopBar` is used instead
 **Why does Task Manager show the app twice?**
 While the island shows notifications, the app turns off Windows' own banners so you don't see every message twice. It does this in the notification settings of your Windows account, and restarts the Windows notification service for a moment. The second, tiny process puts the banners back if the app ever crashes.
 
+**I ended both processes or deleted the app, and Windows shows no banners any more.**
+Start the app again from the same folder, with its `data` folder, and choose **Quit** from the tray icon: that puts the banners back. If `data` is gone, turn on **Show notification banners** for each app in Windows Settings → System → Notifications.
+
 **Does it send anything about me?**
 No. There is no account and no tracking. It goes online only to look up lyrics and missing covers, and both can be turned off. [PRIVACY.md](PRIVACY.md) has the details.
 
