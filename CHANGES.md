@@ -4,6 +4,21 @@ GlassTopBar is a modified version of [Rustamic (Dynamic Rust)](https://github.co
 
 The original commits are still in the history of this repository, so `git diff 86d4586` shows every line that changed.
 
+## 1.3.8, 30 December 2026
+
+New:
+
+- The app tells you when there is a newer version: a pill in the accent colour on the bar. Clicking it shows the version and its size, with buttons to update, skip this version or be told again later. Like the others, the pill can be dragged to another place.
+- **Update now** downloads the new version from GitHub, compares its SHA-256 with the one GitHub gives, puts it in place of the old one and opens it. Your settings are not touched. If the new version does not start, the old one comes back.
+- Settings → General → Check for Updates turns this off, or checks at once. Nothing is downloaded until you click.
+
+Versions up to 1.3.7 can't do this yet, so they have to be replaced by hand once more.
+
+Changed:
+
+- The folder next to the app is now called `GlassTopBar-data` instead of `data`, so that it is not mixed up with that of another app in the same place. Your settings, reminders and saved lyrics move there at the first start. Files of other apps in `data` are left alone, and `data` is removed only if nothing is left in it.
+- Built from source, the program is now `glasstopbar.exe` instead of `dynamic-rust.exe`. The downloads keep their name.
+
 ## 1.3.7, 30 December 2026
 
 Fixed:

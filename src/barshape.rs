@@ -1,4 +1,4 @@
-// Rustamic (Dynamic Rust) — Top Bar blocks
+// GlassTopBar: Top Bar blocks
 // SPDX-License-Identifier: GPL-3.0-only
 //
 // The outline of a "soft" Top Bar block (it curves out into the screen's top edge), for the glass

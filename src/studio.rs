@@ -55,11 +55,7 @@ impl Rows<'_> {
 
     /// Text on the accent: black or white, whichever reads better.
     fn on_accent(&self) -> Rgba {
-        if self.accent.is_dark() {
-            Rgba::new(0.97, 0.97, 0.97, 1.0)
-        } else {
-            Rgba::new(0.04, 0.06, 0.10, 1.0)
-        }
+        ink_on(self.accent)
     }
 }
 
@@ -547,6 +543,7 @@ impl UiState {
         );
         let on = self.config.start_with_windows;
         y = self.row_toggle(r, c, y, tr.startup_title, tr.startup_sub, on, WidgetAction::ToggleStartWithWindows);
+        y = self.row_updates(r, c, y, lang);
 
         let on = self.config.hover_to_open;
         y = self.row_toggle(r, c, y, tr.hover_open_title, tr.hover_open_sub, on, toggle(|c| &mut c.hover_to_open));
@@ -1406,6 +1403,7 @@ impl UiState {
             cfg.show_privacy_dots,
             cfg.show_active_window,
             !fixed,
+            cfg.check_updates,
         ][pill];
         let hov = !fixed && self.order_drag.is_none() && rect.contains(self.mouse_x, self.mouse_y);
         let fill = match (self.order_drag == Some(pill), hov) {
@@ -1442,6 +1440,7 @@ impl UiState {
                 r.draw_rounded_rect(cx - 9.0, cy - 6.5, 18.0, 13.0, 2.5, 1.3, col);
                 r.draw_line(cx - 9.0, cy - 3.0, cx + 9.0, cy - 3.0, 1.3, col);
             }
+            P_UPDATE => draw_update_icon(r, cx, cy, 1.0, r.ink(ink)),
             P_MUSIC => {
                 // A note
                 let col = r.ink(ink);
@@ -1522,16 +1521,61 @@ impl UiState {
         if !c.hidden(y, ROW_H) {
             let btn_w = open.map_or(0.0, |key| self.open_btn(r, c, c.x + c.w - 58.0, y, key));
             self.row_card(r, c, y, ROW_H, title, sub, c.w - 74.0 - btn_w);
-            let sw = RectF { x: c.x + c.w - 50.0, y: y + 13.0, w: 38.0, h: 22.0 };
-            r.fill_rounded_rect(sw.x, sw.y, sw.w, sw.h, 11.0, if on { c.accent } else { white(0.22) });
-            // A white accent would hide a white knob.
-            let knob = if on && c.accent.r.min(c.accent.g).min(c.accent.b) > 0.9 {
-                Rgba::new(0.12, 0.13, 0.16, 0.95)
-            } else {
-                white(0.98)
+            self.switch(r, c, y, on, action);
+        }
+        y + ROW_H + ROW_GAP
+    }
+
+    fn switch(&mut self, r: &mut NativeRenderer, c: &Rows, y: f32, on: bool, action: WidgetAction) {
+        let sw = RectF { x: c.x + c.w - 50.0, y: y + 13.0, w: 38.0, h: 22.0 };
+        r.fill_rounded_rect(sw.x, sw.y, sw.w, sw.h, 11.0, if on { c.accent } else { white(0.22) });
+        // A white accent would hide a white knob.
+        let knob = if on && c.accent.r.min(c.accent.g).min(c.accent.b) > 0.9 {
+            Rgba::new(0.12, 0.13, 0.16, 0.95)
+        } else {
+            white(0.98)
+        };
+        r.fill_circle(sw.x + if on { 27.0 } else { 11.0 }, sw.y + 11.0, 8.5, knob);
+        self.widgets.push(HitItem { rect: sw, action });
+    }
+
+    /// Looking for a newer version: the switch, and a button to look (or update) now.
+    fn row_updates(&mut self, r: &mut NativeRenderer, c: &Rows, y: f32, lang: Lang) -> f32 {
+        use crate::update::{Look, MINE};
+        if !c.hidden(y, ROW_H) {
+            let tr = i18n::tr(lang);
+            let on = self.config.check_updates;
+            let offer = self.update_offer().cloned();
+            let sub = match (&offer, self.update.look, lang) {
+                (Some(o), ..) if o.step != Step::Waits => update_label(lang, o),
+                (Some(o), _, Lang::Vi) => format!("Có bản {} · đang dùng {MINE}", o.version),
+                (Some(o), _, Lang::Zh) => format!("新版本 {} · 当前 {MINE}", o.version),
+                (Some(o), _, Lang::En) => format!("Version {} is out · you have {MINE}", o.version),
+                (_, Look::Asking, Lang::Vi) => "Đang kiểm tra…".to_string(),
+                (_, Look::Asking, Lang::Zh) => "正在检查…".to_string(),
+                (_, Look::Asking, Lang::En) => "Checking…".to_string(),
+                (_, Look::Newest, Lang::Vi) => format!("{MINE} là bản mới nhất"),
+                (_, Look::Newest, Lang::Zh) => format!("{MINE} 已是最新版本"),
+                (_, Look::Newest, Lang::En) => format!("{MINE} is the newest version"),
+                (_, Look::NoAnswer, Lang::Vi) => "Không kết nối được GitHub".to_string(),
+                (_, Look::NoAnswer, Lang::Zh) => "无法连接 GitHub".to_string(),
+                (_, Look::NoAnswer, Lang::En) => "GitHub can't be reached".to_string(),
+                (_, Look::None, Lang::Vi) => format!("Đang dùng {MINE} · mỗi ngày một lần"),
+                (_, Look::None, Lang::Zh) => format!("当前 {MINE} · 每天一次"),
+                (_, Look::None, Lang::En) => format!("You have {MINE} · once a day"),
             };
-            r.fill_circle(sw.x + if on { 27.0 } else { 11.0 }, sw.y + 11.0, 8.5, knob);
-            self.widgets.push(HitItem { rect: sw, action });
+            let btn = match &offer {
+                Some(o) if matches!(o.step, Step::Comes(_) | Step::Opens) => None,
+                Some(_) => Some((tr.updates_now, true, UpdateAct::Now)),
+                None => Some((tr.updates_check, false, UpdateAct::Check)),
+            };
+            let btn_w = btn.map_or(0.0, |(label, ..)| r.measure_text_width(label, c.family, 11.0 * c.fscale, 700) + 20.0);
+            self.row_card(r, c, y, ROW_H, tr.updates_title, &sub, c.w - 82.0 - btn_w);
+            if let Some((label, strong, act)) = btn {
+                let rect = RectF { x: c.x + c.w - 58.0 - btn_w, y: y + 12.0, w: btn_w, h: 24.0 };
+                self.pill(r, c, rect, label, strong, WidgetAction::Update(act));
+            }
+            self.switch(r, c, y, on, WidgetAction::Update(UpdateAct::Auto));
         }
         y + ROW_H + ROW_GAP
     }

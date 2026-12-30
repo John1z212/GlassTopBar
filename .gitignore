@@ -3,6 +3,7 @@ target/
 
 # Settings and caches of a development run
 /data/
+/GlassTopBar-data/
 screenshots/
 *.exe
 

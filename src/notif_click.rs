@@ -1,4 +1,4 @@
-// Rustamic: what a click on a notification does, the same as clicking it in Windows.
+// GlassTopBar: what a click on a notification does, the same as clicking it in Windows.
 //
 // - Zalo: its own popup (out of sight while the island shows the message) is clicked, which opens
 //   that conversation.

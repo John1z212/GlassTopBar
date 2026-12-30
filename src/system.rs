@@ -708,7 +708,7 @@ pub fn is_fullscreen_app_active(self_hwnd: HWND) -> bool {
             return false;
         }
 
-        // Only hide if the fullscreen app is on the SAME monitor as Rustamic
+        // Only hide if the fullscreen app is on the SAME monitor as the bar
         let self_mon = MonitorFromWindow(self_hwnd, MONITOR_DEFAULTTONEAREST);
         let fg_mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
         if self_mon != fg_mon {
@@ -892,7 +892,7 @@ fn create_logon_task(exe: &str) -> bool {
     for u in xml.encode_utf16() {
         bytes.extend_from_slice(&u.to_le_bytes());
     }
-    let file = std::env::temp_dir().join(format!("rustamic-task-{}.xml", std::process::id()));
+    let file = std::env::temp_dir().join(format!("glasstopbar-task-{}.xml", std::process::id()));
     if std::fs::write(&file, bytes).is_err() {
         return false;
     }

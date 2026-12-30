@@ -81,6 +81,11 @@ const WM_APP_WIDGETS: u32 = WM_APP + 12;
 const WM_APP_SHELL: u32 = WM_APP + 13;
 const WM_APP_MEDIA_ICON: u32 = WM_APP + 14;
 const WM_APP_AUDIO_READ: u32 = WM_APP + 15;
+const WM_APP_UPDATE: u32 = WM_APP + 16;
+
+pub const CLASS_NAME: PCWSTR = w!("GlassTopBar");
+/// What it was up to 1.3.7, and still is in Rustamic, the app this one is based on.
+const OLD_CLASS_NAME: PCWSTR = w!("DynamicRustNativeIsland");
 /// Answer to `UiEffect::RefreshAudio`, on its way to the UI.
 static AUDIO_READ: std::sync::Mutex<Option<audio::AudioRead>> = std::sync::Mutex::new(None);
 /// Icon fetched for a playing app, on its way to the UI: what it was looked up for, its PNG.
@@ -88,9 +93,10 @@ type FetchedIcon = ((String, i32), Option<std::sync::Arc<Vec<u8>>>);
 static MEDIA_ICON_READY: std::sync::Mutex<Option<FetchedIcon>> = std::sync::Mutex::new(None);
 const WM_CONTEXTMENU: u32 = 0x007B;
 
+/// The name Rustamic and the versions up to 1.3.7 use: of all of them only one can run.
 const SINGLE_INSTANCE_MUTEX_NAME: PCWSTR = w!("Local\\Rustamic_DynamicRust_SingleInstance_v1");
 
-/// Process-wide named mutex guard ensuring strictly ONE Rustamic Island instance runs at a time.
+/// Process-wide named mutex guard ensuring strictly ONE instance runs at a time.
 struct SingleInstanceGuard(HANDLE);
 
 impl SingleInstanceGuard {
@@ -321,6 +327,7 @@ struct AppContext {
     notif_ctrl: NotificationController,
     sys_ctrl: SystemController,
     widgets_ctrl: crate::widgets_win::WidgetsController,
+    updater: crate::update::Updater,
     shell_ctrl: crate::shell_win::ShellCtrl,
     volume_latest: Arc<Mutex<VolumeState>>,
     audio_devices_latest: Arc<Mutex<Vec<AudioDevice>>>,
@@ -1005,6 +1012,7 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
                 ctx.media_ctrl
                     .set_web_browsing_mode(ctx.ui.config.web_browsing_mode);
                 ctx.media_ctrl.set_find_covers(ctx.ui.config.find_covers);
+                ctx.updater.send(crate::update::Cmd::Auto(ctx.ui.config.check_updates));
                 ctx.media_ctrl
                     .set_hidden_apps(hidden_media_ids(&ctx.ui.config));
                 if (ctx.ui.config.show_sys_stats && !prev_sys)
@@ -1138,6 +1146,7 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
             UiEffect::EmptyRecycleBin => ctx.widgets_ctrl.empty_recycle_bin(),
             UiEffect::WifiRescan => ctx.widgets_ctrl.rescan_wifi(),
             UiEffect::SetBluetooth(on) => ctx.widgets_ctrl.set_bluetooth(on),
+            UiEffect::Update(cmd) => ctx.updater.send(cmd),
             UiEffect::OpenSettings(uri) => crate::widgets_win::open_settings(uri),
             UiEffect::EndApp(pids) => {
                 crate::widgets_win::end_app(&pids);
@@ -1247,6 +1256,7 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
                     .enabled_flag
                     .store(ctx.ui.config.show_notifications, Ordering::Relaxed);
                 let _ = ctx.notif_ctrl.wake_tx.send(NotifWake::ConfigChanged);
+                ctx.updater.send(crate::update::Cmd::Auto(ctx.ui.config.check_updates));
                 ctx.shell_ctrl
                     .set_banner_guard(ctx.ui.config.show_notifications);
                 ctx.sys_ctrl.trigger_refresh();
@@ -1671,6 +1681,14 @@ unsafe extern "system" fn wnd_proc(
             });
             LRESULT(0)
         }
+        WM_APP_UPDATE => {
+            with_ctx(|ctx| {
+                let news = ctx.updater.news();
+                ctx.ui.on_update_news(news);
+                sync_timers(ctx);
+            });
+            LRESULT(0)
+        }
         WM_POWERBROADCAST => {
             let saver_changed = wparam.0 == PBT_POWERSETTINGCHANGE as usize
                 && system::note_power_setting(lparam.0 as *const _);
@@ -2023,28 +2041,29 @@ fn fail_to_start(cfg: &config::AppConfig, error: &str) -> ! {
 }
 
 pub fn run() {
-    let class_name = w!("DynamicRustNativeIsland");
+    let class_name = CLASS_NAME;
 
     // Enforce a strict single instance across all monitors & launch paths (portable, MSIX, Startup).
     // If another instance is already running, reveal/expand the existing Island and exit immediately.
     let Some(_single_instance) = SingleInstanceGuard::acquire_named(SINGLE_INSTANCE_MUTEX_NAME)
     else {
         unsafe {
-            if let Ok(existing) = FindWindowW(class_name, PCWSTR::null()) {
-                if !existing.is_invalid() {
+            for class in [CLASS_NAME, OLD_CLASS_NAME] {
+                if let Ok(existing) = FindWindowW(class, PCWSTR::null()) {
                     let _ = PostMessageW(existing, WM_APP_REVEAL, WPARAM(0), LPARAM(0));
                 }
             }
         }
         return;
     };
-    close_legacy_duplicate_windows(class_name);
+    close_legacy_duplicate_windows(OLD_CLASS_NAME);
 
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = OleInitialize(None);
     }
 
+    config::leave_old_folder();
     let mut initial_cfg = config::load_config();
     sync_autostart(&mut initial_cfg);
     let mut perf_state = PerfState::new(&initial_cfg);
@@ -2167,6 +2186,7 @@ pub fn run() {
         initial_cfg.show_privacy_dots,
     );
     let widgets_ctrl = crate::widgets_win::start(hwnd_raw, WM_APP_WIDGETS);
+    let updater = crate::update::start(hwnd_raw, WM_APP_UPDATE, initial_cfg.check_updates);
     let shell_ctrl =
         crate::shell_win::start(hwnd_raw, WM_APP_SHELL, initial_cfg.show_notifications);
     let volume_latest = Arc::new(Mutex::new(VolumeState::default()));
@@ -2217,6 +2237,7 @@ pub fn run() {
             notif_ctrl,
             sys_ctrl,
             widgets_ctrl,
+            updater,
             shell_ctrl,
             volume_latest,
             audio_devices_latest,
@@ -2636,7 +2657,7 @@ mod tests {
 
     #[test]
     fn single_instance_mutex_blocks_second_acquire_until_dropped() {
-        let name = w!("Local\\Rustamic_Test_SingleInstance_Mutex_Unit");
+        let name = w!("Local\\GlassTopBar_Test_SingleInstance_Mutex_Unit");
         let first = SingleInstanceGuard::acquire_named(name);
         assert!(first.is_some(), "first instance must acquire mutex");
         let second = SingleInstanceGuard::acquire_named(name);

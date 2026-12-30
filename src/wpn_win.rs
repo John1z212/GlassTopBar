@@ -1,4 +1,4 @@
-// Rustamic: Windows' own toast banners off while the app shows notifications itself.
+// GlassTopBar: Windows' own toast banners off while the app shows notifications itself.
 //
 // On current Windows 11 the per-app "Show notification banners" setting lives in the
 // notification platform's database (`wpndatabase.db`, `HandlerSettings` key `s:banner`), owned

@@ -41,6 +41,7 @@ It is an unofficial, modified version of [Rustamic (Dynamic Rust)](https://githu
 | **Clock** | 12 or 24 hours, with or without seconds | |
 | **Keyboard** | Current input language | Your languages, one click to switch |
 | **Recycle Bin** | Number of items | Size, open, empty |
+| **Update** | Only there when a newer version is out | Update, skip this version, or later |
 
 Every pill can be turned off, and those on the right can be dragged into another order.
 
@@ -106,6 +107,7 @@ Scroll inside the music popup to reach both. The timer has 5, 15 and 25 minute p
 - Hold Ctrl to click through it
 - Lock, restart and shut down from the island; the last two ask for a second click
 - Starts with Windows, if you want it to
+- Tells you when a newer version is out, and updates itself when you click
 - In English, Vietnamese and Chinese
 
 <sub>The pictures were taken from the running app. The song, lyrics, names and networks in them are made-up samples.</sub>
@@ -173,11 +175,11 @@ You can also [build it yourself](#building-it).
 
 ### Your settings
 
-Everything you set is in the `data` folder next to the app: settings, looks, reminders and saved lyrics. Each time you change something, a spare copy of the settings, looks and reminders also goes to `%APPDATA%\GlassTopBar`. If `data` is lost, the app starts again from that copy.
+Everything you set is in the `GlassTopBar-data` folder next to the app (`data` up to version 1.3.7, moved by itself): settings, looks, reminders and saved lyrics. Each time you change something, a spare copy of the settings, looks and reminders also goes to `%APPDATA%\GlassTopBar`. If `GlassTopBar-data` is lost, the app starts again from that copy.
 
-- **Update:** quit the app and replace the `.exe`.
+- **Update:** click the coloured pill that appears when a newer version is out, then **Update now**. The file name stays as it was, even with the older version number in it. From 1.3.7 or older, quit the app and replace the `.exe` by hand once.
 - **Move to another PC:** copy the whole folder.
-- **Start over:** quit the app and delete both `data` and `%APPDATA%\GlassTopBar`.
+- **Start over:** quit the app and delete both `GlassTopBar-data` and `%APPDATA%\GlassTopBar`.
 
 If the app's folder can't be written to, `%APPDATA%\GlassTopBar` is used instead.
 
@@ -193,10 +195,10 @@ If the app's folder can't be written to, `%APPDATA%\GlassTopBar` is used instead
 While the island shows notifications, the app turns off Windows' own banners so you don't see every message twice. It does this in the notification settings of your Windows account, and restarts the Windows notification service for a moment. The second, tiny process puts the banners back if the app ever crashes.
 
 **I ended both processes or deleted the app, and Windows shows no banners any more.**
-Start the app again from the same folder, with its `data` folder, and choose **Quit** from the tray icon: that puts the banners back. If `data` is gone, turn on **Show notification banners** for each app in Windows Settings → System → Notifications.
+Start the app again from the same folder, with its `GlassTopBar-data` folder, and choose **Quit** from the tray icon: that puts the banners back. If that folder is gone, turn on **Show notification banners** for each app in Windows Settings → System → Notifications.
 
 **Does it send anything about me?**
-No. There is no account and no tracking. It goes online only to look up lyrics and missing covers, and both can be turned off. [PRIVACY.md](PRIVACY.md) has the details.
+No. There is no account and no tracking. It goes online only to look up lyrics and missing covers and to check for a newer version, and each can be turned off. [PRIVACY.md](PRIVACY.md) has the details.
 
 **The lyrics are a little early or late.**
 Settings → Music → Lyric Sync Offset. Bluetooth headphones have their own.
@@ -213,7 +215,7 @@ cargo test
 cargo build --release
 ```
 
-The app ends up in `target\release\dynamic-rust.exe`.
+The app ends up in `target\release\glasstopbar.exe`.
 
 ## License and credits
 

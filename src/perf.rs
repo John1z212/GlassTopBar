@@ -219,7 +219,7 @@ pub fn read_system_memory_gb() -> (f32, f32) {
     (0.0, 0.0)
 }
 
-/// Reads the TRUE 100% total working-set RAM (MB) of Dynamic Rust (single native process!).
+/// Reads the TRUE 100% total working-set RAM (MB) of the app (single native process!).
 pub fn read_app_ram_mb() -> f32 {
     use windows::Win32::System::ProcessStatus::{
         K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,

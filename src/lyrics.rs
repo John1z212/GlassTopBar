@@ -1748,15 +1748,27 @@ impl WinHttpClient {
         path_and_query: &str,
         extra_headers: &str,
     ) -> Result<(u32, String), ()> {
-        let (status, body) = self.request_method(host, false, path_and_query, extra_headers, &[], 512 * 1024)?;
+        let (status, body) = self.request_method(host, false, path_and_query, extra_headers, &[], 512 * 1024, &mut |_| {})?;
         Ok((status, String::from_utf8_lossy(&body).into_owned()))
     }
 
     /// A picture, or `None` when it is missing, cut off by the limit or unreachable.
     pub(crate) fn get_bytes(&mut self, host: &'static str, path_and_query: &str) -> Option<Vec<u8>> {
         const LIMIT: usize = 2 * 1024 * 1024;
-        let (status, body) = self.request_method(host, false, path_and_query, "", &[], LIMIT).ok()?;
+        let (status, body) = self.request_method(host, false, path_and_query, "", &[], LIMIT, &mut |_| {}).ok()?;
         (status == 200 && !body.is_empty() && body.len() < LIMIT).then_some(body)
+    }
+
+    /// A file of `size` bytes, or `None`. `on_data` hears how many have come.
+    pub(crate) fn download(
+        &mut self,
+        host: &'static str,
+        path: &str,
+        size: usize,
+        on_data: &mut dyn FnMut(usize),
+    ) -> Option<Vec<u8>> {
+        let (status, body) = self.request_method(host, false, path, "", &[], size, on_data).ok()?;
+        (status == 200 && body.len() == size).then_some(body)
     }
 
     fn post(
@@ -1766,10 +1778,11 @@ impl WinHttpClient {
         extra_headers: &str,
         body: &[u8],
     ) -> Result<(u32, String), ()> {
-        let (status, body) = self.request_method(host, true, path_and_query, extra_headers, body, 1536 * 1024)?;
+        let (status, body) = self.request_method(host, true, path_and_query, extra_headers, body, 1536 * 1024, &mut |_| {})?;
         Ok((status, String::from_utf8_lossy(&body).into_owned()))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn request_method(
         &mut self,
         host: &'static str,
@@ -1778,6 +1791,7 @@ impl WinHttpClient {
         extra_headers: &str,
         req_body: &[u8],
         max_body_bytes: usize,
+        on_data: &mut dyn FnMut(usize),
     ) -> Result<(u32, Vec<u8>), ()> {
         // Retry once with a fresh connection handle on stale socket, and up to 2 short waits on 429/502-504
         for attempt in 0..3 {
@@ -1791,6 +1805,7 @@ impl WinHttpClient {
                 extra_headers,
                 req_body,
                 max_body_bytes,
+                on_data,
             ) {
                 Ok((status, body, retry_after_secs)) => {
                     let retryable = status == 429 || matches!(status, 502..=504);
@@ -1821,6 +1836,7 @@ impl WinHttpClient {
         extra_headers: &str,
         req_body: &[u8],
         max_body_bytes: usize,
+        on_data: &mut dyn FnMut(usize),
     ) -> Result<(u32, Vec<u8>, Option<u64>), ()> {
         unsafe {
             let wide_path = to_wide(path_and_query);
@@ -1904,6 +1920,7 @@ impl WinHttpClient {
                     break;
                 }
                 body.extend_from_slice(&buf[..read as usize]);
+                on_data(body.len());
             }
 
             let _ = WinHttpCloseHandle(req);
@@ -3829,7 +3846,7 @@ mod tests {
 
     #[test]
     fn test_disk_cache_roundtrip_ttl_and_eviction() {
-        let dir = std::env::temp_dir().join(format!("dynamic-rust-lyr-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("glasstopbar-lyr-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut cache = LyricsDiskCache::new(dir.clone(), 1000, 100);
         let sample = vec![LyricLine {
@@ -3852,7 +3869,7 @@ mod tests {
 
     #[test]
     fn test_disk_cache_found_lyrics_never_expire() {
-        let dir = std::env::temp_dir().join(format!("dynamic-rust-lyr-perm-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("glasstopbar-lyr-perm-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut cache = LyricsDiskCache::new(dir.clone(), DISK_CACHE_TTL_FOUND_SECS, DISK_CACHE_TTL_NONE_SECS);
         let sample = vec![LyricLine {

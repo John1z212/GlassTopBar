@@ -1,4 +1,4 @@
-// Rustamic: Windows shell services for the Top Bar, on one background thread:
+// GlassTopBar: Windows shell services for the Top Bar, on one background thread:
 // - the active window (title + app icon) for the bar's left side,
 // - a notification-area (tray) host: a hidden `Shell_TrayWnd` placed ahead of Explorer's, so
 //   `Shell_NotifyIcon` reaches it first; every message is handed down to the next one below, in

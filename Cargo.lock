@@ -3,8 +3,8 @@
 version = 4
 
 [[package]]
-name = "dynamic-rust"
-version = "1.3.7"
+name = "glasstopbar"
+version = "1.3.8"
 dependencies = [
  "serde",
  "serde_json",

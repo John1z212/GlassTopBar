@@ -14,12 +14,14 @@ pub struct HiddenMedia {
 pub const GLASS_PRESETS: [&str; 8] = ["liquid", "crystal", "frosted", "smoked", "navy", "pink", "silver", "custom"];
 
 /// Every Top Bar pill, as `AppConfig::bar_order` names them.
-pub const BAR_PILLS: [&str; 14] = [
+pub const BAR_PILLS: [&str; 15] = [
     "tray", "bluetooth", "wifi", "battery", "date", "clock", "keyboard", "bin", "ram", "cpu", "gpu", "privacy",
-    "title", "music",
+    "title", "music", "update",
 ];
 /// The Island (what plays): in the middle of the bar, or one of the side groups' pills.
 pub const PILL_MUSIC: usize = 13;
+/// A newer version. In an order saved before it was there, it goes left of the Wi-Fi.
+pub const PILL_UPDATE: usize = 14;
 /// The left group as it is at first; every other pill starts on the right.
 const LEFT_PILLS: [usize; 5] = [8, 9, 10, 11, 12];
 /// Top Bar looks: one long bubble, or a block per group (with a gap above, against the screen
@@ -141,6 +143,8 @@ pub struct AppConfig {
     pub autostart_path: String,     // exe path the logon task was registered for ("" = never)
     pub autostart_host: String,     // computer the logon task was registered on (portable moves)
     pub language: String,           // "en" | "vi" | "zh"
+    pub check_updates: bool,        // look for a newer version once a day
+    pub skipped_version: String,    // the newer version the user does not want ("" = none)
 }
 
 impl AppConfig {
@@ -168,7 +172,9 @@ impl AppConfig {
             if !seen[i] {
                 seen[i] = true;
                 let side = if i == PILL_MUSIC { 1 } else if LEFT_PILLS.contains(&i) { 0 } else { 2 };
-                g[side].push(i);
+                let at = g[side].iter().position(|&p| i == PILL_UPDATE && BAR_PILLS[p] == "wifi");
+                let at = at.unwrap_or(g[side].len());
+                g[side].insert(at, i);
             }
         }
         g
@@ -300,6 +306,8 @@ impl Default for AppConfig {
             autostart_path: String::new(),
             autostart_host: String::new(),
             language: "en".to_string(),
+            check_updates: true,
+            skipped_version: String::new(),
         }
     }
 }
@@ -309,10 +317,12 @@ fn config_file_path() -> &'static Path {
     PATH.get_or_init(build_config_file_path)
 }
 
+const FOLDER: &str = "GlassTopBar-data";
+
 /// Folder holding everything the app keeps (config, reminders, lyrics cache).
-/// On Windows it is portable: a `data` folder next to the app, so copying the whole app folder
+/// On Windows it is portable: a `GlassTopBar-data` folder next to the app, so copying the whole app folder
 /// to another PC (or moving it) keeps every setting. A development build in
-/// `<crate>/target/<profile>/` uses `<crate>/data`, so `cargo clean` never wipes it. The settings
+/// `<crate>/target/<profile>/` uses the one in `<crate>`, so `cargo clean` never wipes it. The settings
 /// and reminders are also kept in `%APPDATA%` (`keep_spare`), for when it is lost. When that
 /// folder can't be written (e.g. under Program Files) it falls back to `%APPDATA%\GlassTopBar`.
 pub fn data_dir() -> &'static Path {
@@ -345,23 +355,92 @@ fn portable_root(exe_dir: &Path) -> PathBuf {
     }
 }
 
-fn build_data_dir() -> PathBuf {
-    let legacy = legacy_data_dir();
-    let Some(exe_dir) = std::env::current_exe()
-        .ok()
-        .and_then(|e| e.parent().map(Path::to_path_buf))
-    else {
-        return legacy;
-    };
-    let dir = portable_root(&exe_dir).join("data");
+fn app_root() -> Option<PathBuf> {
+    Some(portable_root(std::env::current_exe().ok()?.parent()?))
+}
+
+/// Next to the app if that can be written, else `%APPDATA%`.
+fn choose_dir(root: &Path) -> PathBuf {
+    let dir = root.join(FOLDER);
     let probe = dir.join(format!(".write-test-{}", std::process::id()));
     let writable = fs::create_dir_all(&dir).is_ok() && fs::write(&probe, b"").is_ok();
     let _ = fs::remove_file(&probe);
-    if !writable {
-        return legacy;
+    if writable {
+        dir
+    } else {
+        legacy_data_dir()
     }
-    bring_over(&legacy, &dir);
+}
+
+fn build_data_dir() -> PathBuf {
+    let legacy = legacy_data_dir();
+    let dir = app_root().map_or_else(|| legacy.clone(), |root| choose_dir(&root));
+    if dir != legacy {
+        bring_over(&legacy, &dir);
+    }
     dir
+}
+
+/// Takes the app's files out of the `data` folder that versions before this one used. Another app
+/// may use a folder of that name too, so only what is known to be from here is moved. Call it
+/// before anything reads `data_dir`, and only as the one running copy of the app.
+pub fn leave_old_folder() {
+    if let Some(root) = app_root() {
+        let old = root.join("data");
+        if old.is_dir() {
+            move_ours(&old, &choose_dir(&root));
+        }
+    }
+}
+
+fn move_ours(old: &Path, dir: &Path) {
+    let _ = fs::create_dir_all(dir);
+    let text = |name: &str| fs::read_to_string(old.join(name)).unwrap_or_default();
+    if is_our_config(&text("config.json")) {
+        move_newer(&old.join("reminders.json"), &dir.join("reminders.json"));
+        for e in fs::read_dir(old).into_iter().flatten().flatten() {
+            if e.file_name().to_string_lossy().starts_with("config.json.broken-") {
+                move_newer(&e.path(), &dir.join(e.file_name()));
+            }
+        }
+        // Last, as the others are known by it: cut short, it goes on at the next start.
+        move_newer(&old.join("config.json"), &dir.join("config.json"));
+    }
+    if text("banner_guard.txt").starts_with("owner=") {
+        move_newer(&old.join("banner_guard.txt"), &dir.join("banner_guard.txt"));
+    }
+    let (songs, to) = (old.join("lyrics_cache"), dir.join("lyrics_cache"));
+    if songs.is_dir() {
+        let _ = fs::create_dir_all(&to);
+        for e in fs::read_dir(&songs).into_iter().flatten().flatten() {
+            let name = e.file_name();
+            let hash = name.to_str().and_then(|n| n.strip_suffix(".json"));
+            if hash.is_some_and(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit())) {
+                move_newer(&e.path(), &to.join(&name));
+            }
+        }
+        let _ = fs::remove_dir(&songs);
+    }
+    // Only goes when nothing is left in it.
+    let _ = fs::remove_dir(old);
+}
+
+fn is_our_config(content: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(content)
+        .is_ok_and(|v| ["glassPreset", "hoverToOpen", "instantCollapse"].iter().all(|k| v.get(k).is_some()))
+}
+
+/// Moves a file; where there is one already the newer stays (an older version may have been used
+/// again in between).
+fn move_newer(from: &Path, to: &Path) {
+    let written = |p: &Path| fs::metadata(p).and_then(|m| m.modified()).ok();
+    let Some(new) = written(from) else { return };
+    if written(to).is_some_and(|there| there >= new) {
+        let _ = fs::remove_file(from);
+    } else if fs::rename(from, to).is_err() && fs::copy(from, to).is_ok() {
+        // On another drive.
+        let _ = fs::remove_file(from);
+    }
 }
 
 /// First portable run: the settings, reminders and cached lyrics from `%APPDATA%`. Nothing that is
@@ -530,27 +609,27 @@ mod tests {
         assert_eq!(c.bar_size, AppConfig::default().bar_size);
         assert!(c.click_pills.is_empty());
         let (c, whole) = read_config(r#"{"language":"vi","goneSetting":1}"#).unwrap();
-        assert!(whole && c.language == "vi" && c.click_pills.is_empty());
+        assert!(whole && c.language == "vi" && c.click_pills.is_empty() && c.check_updates);
         assert!(read_config("not json").is_none());
     }
 
     #[test]
     fn bar_pills_keep_the_users_order() {
         let mut c = AppConfig::default();
-        let right = vec![0, 1, 2, 3, 4, 5, 6, 7];
+        let right = vec![0, 1, 14, 2, 3, 4, 5, 6, 7];
         assert_eq!(c.bar_groups(), [vec![8, 9, 10, 11, 12], vec![13], right.clone()]);
         // Battery to the right of the clock
-        assert!(c.move_bar_pill(3, 2, 5));
-        assert_eq!(c.bar_groups()[2], [0, 1, 2, 4, 5, 3, 6, 7]);
-        assert!(!c.move_bar_pill(3, 2, 5));
+        assert!(c.move_bar_pill(3, 2, 6));
+        assert_eq!(c.bar_groups()[2], [0, 1, 14, 2, 4, 5, 3, 6, 7]);
+        assert!(!c.move_bar_pill(3, 2, 6));
         // The clock to the left group, the Island to the right one; nothing else in the middle.
         assert!(c.move_bar_pill(5, 0, 0));
         assert!(c.move_bar_pill(PILL_MUSIC, 2, 0));
         assert!(!c.move_bar_pill(0, 1, 0));
-        assert_eq!(c.bar_groups(), [vec![5, 8, 9, 10, 11, 12], vec![], vec![13, 0, 1, 2, 4, 3, 6, 7]]);
+        assert_eq!(c.bar_groups(), [vec![5, 8, 9, 10, 11, 12], vec![], vec![13, 0, 1, 14, 2, 4, 3, 6, 7]]);
         // An order saved before the left group could change: the right group alone.
         c.bar_order = ["bin", "nope", "bin", "clock"].map(String::from).to_vec();
-        assert_eq!(c.bar_groups(), [vec![8, 9, 10, 11, 12], vec![13], vec![7, 5, 0, 1, 2, 3, 4, 6]]);
+        assert_eq!(c.bar_groups(), [vec![8, 9, 10, 11, 12], vec![13], vec![7, 5, 0, 1, 14, 2, 3, 4, 6]]);
     }
 
     #[test]
@@ -568,7 +647,7 @@ mod tests {
 
     #[test]
     fn portable_root_uses_crate_folder_for_cargo_builds() {
-        let dir = std::env::temp_dir().join(format!("rustamic-root-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("glasstopbar-root-test-{}", std::process::id()));
         let exe_dir = dir.join("target").join("release");
         fs::create_dir_all(&exe_dir).unwrap();
         // Plain app folder (no Cargo.toml above target/): data stays next to the exe
@@ -578,6 +657,60 @@ mod tests {
         let flat = dir.join("App");
         assert_eq!(portable_root(&flat), flat);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_old_folder_is_left_without_losing_or_taking_anything() {
+        let root = std::env::temp_dir().join(format!("glass-move-{}", std::process::id()));
+        let (old, new) = (root.join("data"), root.join("App-data"));
+        let put = |path: PathBuf, text: &str, secs: u64| {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, text).unwrap();
+            let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000 + secs);
+            fs::File::options().write(true).open(&path).unwrap().set_modified(at).unwrap();
+        };
+        let read = |p: PathBuf| fs::read_to_string(p).unwrap_or_default();
+        let config = |lang: &str| {
+            serde_json::to_string(&AppConfig { language: lang.to_string(), ..Default::default() }).unwrap()
+        };
+        let song = "lyrics_cache/00ff00ff00ff00ff.json";
+
+        // All of it is the app's: the old folder is gone.
+        put(old.join("config.json"), &config("vi"), 1);
+        put(old.join("config.json.broken-5"), "x", 1);
+        put(old.join("reminders.json"), "[1]", 1);
+        put(old.join("banner_guard.txt"), "owner=1\n", 1);
+        put(old.join(song), "song", 1);
+        move_ours(&old, &new);
+        assert_eq!(read(new.join("config.json")), config("vi"));
+        assert_eq!(read(new.join("config.json.broken-5")), "x");
+        assert_eq!(read(new.join("reminders.json")), "[1]");
+        assert_eq!(read(new.join("banner_guard.txt")), "owner=1\n");
+        assert_eq!(read(new.join(song)), "song");
+        assert!(!old.exists());
+
+        // An older version was used again: of each file the newer stays.
+        put(old.join("config.json"), &config("zh"), 9);
+        put(old.join("reminders.json"), "[0]", 0);
+        move_ours(&old, &new);
+        assert_eq!(read(new.join("config.json")), config("zh"));
+        assert_eq!(read(new.join("reminders.json")), "[1]");
+        assert!(!old.exists());
+
+        // Another app's settings, and what lies beside them, stay where they are.
+        put(old.join("config.json"), r#"{"language":"en"}"#, 20);
+        put(old.join("reminders.json"), "theirs", 20);
+        put(old.join("lyrics_cache/theirs.json"), "theirs", 20);
+        put(old.join(song), "again", 20);
+        move_ours(&old, &new);
+        assert_eq!(read(new.join("config.json")), config("zh"));
+        assert_eq!(read(new.join("reminders.json")), "[1]");
+        assert_eq!(read(new.join(song)), "again");
+        assert_eq!(read(old.join("config.json")), r#"{"language":"en"}"#);
+        assert_eq!(read(old.join("reminders.json")), "theirs");
+        assert_eq!(read(old.join("lyrics_cache/theirs.json")), "theirs");
+        assert!(!old.join(song).exists());
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
@@ -626,7 +759,7 @@ mod tests {
 
     #[test]
     fn broken_config_is_copied_before_reset() {
-        let dir = std::env::temp_dir().join(format!("rustamic-cfg-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("glasstopbar-cfg-test-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("config.json");
         fs::write(&path, [0xEFu8, 0xBB, 0xBF, b'{', b'x']).unwrap();

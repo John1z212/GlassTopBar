@@ -1,4 +1,4 @@
-// Rustamic: an app's own message popup kept out of sight while the bar shows the message.
+// GlassTopBar: an app's own message popup kept out of sight while the bar shows the message.
 //
 // The popup is made see-through and click-through the moment it appears, not hidden: it can
 // still be read and clicked through UI Automation, and the app still takes it down itself. It

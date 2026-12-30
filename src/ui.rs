@@ -6,6 +6,7 @@ use crate::media::{MediaCommand, MediaInfo};
 use crate::notifications::NotifBanner;
 use crate::perf::HardwareProfile;
 use crate::config::{BAR_PILLS, BAR_STYLES};
+use crate::update::{Offer, Step};
 use crate::renderer::{DecodedArt, NativeRenderer, Rgba, TextAlign, TextEdge};
 use crate::system::SystemStats;
 use crate::textedit::{EditKey, TextEdit};
@@ -48,6 +49,7 @@ const P_GPU: usize = 10;
 const P_DOTS: usize = 11;
 const P_TITLE: usize = 12;
 const P_MUSIC: usize = crate::config::PILL_MUSIC;
+const P_UPDATE: usize = crate::config::PILL_UPDATE;
 /// Height of the microphone row under the volume row in the media popup.
 const MIC_ROW_DIP: f32 = 34.0;
 /// The audio device list starts this much closer to the volume / mic sliders above it.
@@ -240,10 +242,12 @@ pub enum BarPop {
     Tray,
     /// Who uses the camera / microphone (the privacy dots).
     Privacy,
+    /// A newer version
+    Update,
 }
 
 impl BarPop {
-    const ALL: [BarPop; 7] = [
+    const ALL: [BarPop; 8] = [
         BarPop::Trash,
         BarPop::Kbd,
         BarPop::Bluetooth,
@@ -251,6 +255,7 @@ impl BarPop {
         BarPop::SysMon,
         BarPop::Tray,
         BarPop::Privacy,
+        BarPop::Update,
     ];
 
     fn idx(self) -> usize {
@@ -267,6 +272,7 @@ impl BarPop {
             BarPop::SysMon => "sysmon",
             BarPop::Tray => "tray",
             BarPop::Privacy => "privacy",
+            BarPop::Update => "update",
         }
     }
 }
@@ -356,6 +362,7 @@ pub enum WidgetAction {
     SetTextColor(&'static str),
     SetTone(&'static str),
     SetDateFormat(&'static str),
+    Update(UpdateAct),
     /// Flip one on / off setting that needs nothing but being saved.
     Toggle(fn(&mut AppConfig) -> &mut bool),
     ToggleLyrics,
@@ -396,6 +403,21 @@ pub enum WidgetAction {
         min: f32,
         max: f32,
     },
+}
+
+/// A click about a newer version.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UpdateAct {
+    Now,
+    /// Never this version again.
+    Skip,
+    /// Not until the app starts again.
+    Later,
+    /// The page that tells what is new.
+    Page,
+    Check,
+    /// Look for one by itself, or not.
+    Auto,
 }
 
 struct HitItem {
@@ -439,6 +461,7 @@ pub enum UiEffect {
     Power(bool),
     OpenRecycleBin,
     EmptyRecycleBin,
+    Update(crate::update::Cmd),
     /// Switch the window in front to this keyboard layout.
     SetKbdLayout(isize),
     WifiRescan,
@@ -738,7 +761,10 @@ pub struct UiState {
     wheel_vol_acc: i32,
     // Top Bar widgets: Recycle Bin / Bluetooth / Wi-Fi / System Monitor pills and popup
     pub bar_data: crate::widgets::WidgetData,
-    bar_pills: [Option<RectF>; 7],
+    bar_pills: [Option<RectF>; 8],
+    update: crate::update::News,
+    /// The newer version put off until the next start.
+    update_later: Option<String>,
     /// Top Bar: the tray (hidden icons) button
     bar_tray_rect: Option<RectF>,
     /// Top Bar: the window in front (title + app icon), and its decoded icon (by app)
@@ -1019,7 +1045,9 @@ impl UiState {
             wheel_flipped: false,
             wheel_vol_acc: 0,
             bar_data: crate::widgets::WidgetData::default(),
-            bar_pills: [None; 7],
+            bar_pills: [None; 8],
+            update: Default::default(),
+            update_later: None,
             bar_tray_rect: None,
             active_win: None,
             active_icon: None,
@@ -1487,7 +1515,7 @@ impl UiState {
     /// Top Bar: the popup of pill `key` (as in `AppConfig::click_pills`) opens when hovered, not
     /// on a click.
     pub fn hover_opens(&self, key: &str) -> bool {
-        self.config.hover_to_open && !self.config.click_pills.iter().any(|p| p == key)
+        key != "update" && self.config.hover_to_open && !self.config.click_pills.iter().any(|p| p == key)
     }
 
     /// Top Bar: cursor is over the RAM / CPU / GPU pills (Island canvas DIPs).
@@ -3091,6 +3119,7 @@ impl UiState {
                         }
                     }
                 }
+                WidgetAction::Update(act) => self.update_click(act, &mut effects),
                 WidgetAction::OpenRecycleBin => effects.push(UiEffect::OpenRecycleBin),
                 WidgetAction::EmptyRecycleBin => {
                     let armed = self.bin_empty_confirm.is_some_and(|at| at.elapsed() < BIN_CONFIRM);
@@ -6391,7 +6420,7 @@ impl UiState {
                 r.set_bar_blocks([None; 3]);
             }
             self.bar_date_rect = None;
-            self.bar_pills = [None; 7];
+            self.bar_pills = [None; 8];
             self.bar_tray_rect = None;
             return None;
         };
@@ -6546,6 +6575,19 @@ impl UiState {
         let (cam_on, mic_on) = (dots && self.stats.camera_active, dots && self.stats.mic_active);
         let dots_pw = if cam_on && mic_on { h + 13.0 * u } else { h };
 
+        // A newer version (as wide at 9 % as at 100 %)
+        let update = self.update_offer().cloned();
+        let update_txt = update.as_ref().map_or(String::new(), |o| update_label(lang, o));
+        let update_tw = match &update {
+            Some(o) if matches!(o.step, Step::Comes(_)) => {
+                let widest = Offer { step: Step::Comes(100), ..o.clone() };
+                r.measure_text_width(&update_label(lang, &widest), family, b_sz, lw_b)
+            }
+            Some(_) => r.measure_text_width(&update_txt, family, b_sz, lw_b),
+            None => 0.0,
+        };
+        let update_pw = (pad * 2.0 + 18.0 * u + update_tw).ceil();
+
         const N: usize = BAR_PILLS.len();
         let mut show = [false; N];
         let mut pw = [0.0f32; N];
@@ -6563,6 +6605,7 @@ impl UiState {
             (P_GPU, show_sys, sys_pw),
             (P_DOTS, cam_on || mic_on, dots_pw),
             (P_MUSIC, music_side != 1, music_w),
+            (P_UPDATE, update.is_some(), update_pw),
         ] {
             show[i] = on;
             pw[i] = w;
@@ -6651,7 +6694,7 @@ impl UiState {
         let right_start = right_start + gap;
         let any_left = left_end > left0;
         let any_right = right_start < right0;
-        let [tray_x, bt_x, wifi_x, bat_x, date_x, time_x, kbd_x, bin_x, ram_x, cpu_x, gpu_x, dots_x, title_at, music_x] = at;
+        let [tray_x, bt_x, wifi_x, bat_x, date_x, time_x, kbd_x, bin_x, ram_x, cpu_x, gpu_x, dots_x, title_at, music_x, update_x] = at;
 
         // The Island: its room in the middle (the title gives way to it), or its place in a group.
         let (cx, room) = match music_x {
@@ -6788,6 +6831,7 @@ impl UiState {
         let tray_a = alpha(tray_x, tray_pw);
         let sys_a = [alpha(ram_x, sys_pw), alpha(cpu_x, sys_pw), alpha(gpu_x, sys_pw)];
         let dots_a = alpha(dots_x, dots_pw);
+        let update_a = alpha(update_x, update_pw);
 
         // What each group shows (with the layout they all share), so a change repaints only
         // the group it is in: a new CPU % or window title is not a full-width repaint.
@@ -6826,6 +6870,10 @@ impl UiState {
                             self.config.accent_color.hash(h);
                         }
                         P_DOTS => (pct(dots_a), cam_on, mic_on).hash(h),
+                        P_UPDATE => {
+                            (pct(update_a), &update_txt).hash(h);
+                            self.config.accent_color.hash(h);
+                        }
                         _ => {}
                     }
                 }
@@ -6878,7 +6926,9 @@ impl UiState {
         self.bar_tray_rect = rect_at(tray_x, tray_pw, tray_a);
         let kbd_rect = rect_at(kbd_x, kbd_pw, kbd_a);
         let dots_rect = rect_at(dots_x, dots_pw, dots_a);
-        self.bar_pills = [bin_rect, kbd_rect, bt_rect, wifi_rect, self.bar_sys_rect, self.bar_tray_rect, dots_rect];
+        let update_rect = rect_at(update_x, update_pw, update_a);
+        let update_asks = update.as_ref().is_some_and(|o| matches!(o.step, Step::Waits | Step::Failed));
+        self.bar_pills = [bin_rect, kbd_rect, bt_rect, wifi_rect, self.bar_sys_rect, self.bar_tray_rect, dots_rect, update_rect];
         let hits = [
             (bin_rect, pill_action(BarPop::Trash, WidgetAction::OpenRecycleBin)),
             (self.bar_date_rect.filter(|_| !date_hover), WidgetAction::CalToggle),
@@ -6887,6 +6937,7 @@ impl UiState {
             (bt_rect, WidgetAction::BarPopToggle(BarPop::Bluetooth)),
             (self.bar_tray_rect, WidgetAction::BarPopToggle(BarPop::Tray)),
             (dots_rect, WidgetAction::BarPopToggle(BarPop::Privacy)),
+            (update_rect.filter(|_| update_asks), WidgetAction::BarPopToggle(BarPop::Update)),
         ];
         for (rect, action) in hits {
             if let Some(rect) = rect {
@@ -7031,6 +7082,40 @@ impl UiState {
                 let chevron = [(cx - 4.5 * u, mid_y - 2.0 * u), (cx, mid_y + 2.5 * u), (cx + 4.5 * u, mid_y - 2.0 * u)];
                 r.draw_with_glow(col, |r| r.draw_polyline(&chevron, 1.8 * u, col));
                 if tray_a < 0.995 {
+                    r.pop_layer();
+                }
+            }
+            // A newer version: the only pill filled with a colour
+            if let (Some(x), Some(o)) = (update_x.filter(|_| update_a > 0.01), &update) {
+                if update_a < 0.995 {
+                    r.push_opacity_layer_in(update_a, (x - 12.0 * u, y - 8.0 * u, update_pw + 24.0 * u, h + 26.0 * u));
+                }
+                let dim = |k: f32| Rgba::new(accent.r * k, accent.g * k, accent.b * k, 1.0);
+                let (fill, ink) = match o.step {
+                    Step::Waits => (accent.with_alpha(1.0), ink_on(accent)),
+                    Step::Failed => (AMBER, ink_on(AMBER)),
+                    Step::Comes(_) | Step::Opens => (dim(0.40), Rgba::new(0.97, 0.97, 0.97, 1.0)),
+                };
+                r.fill_rounded_rect(x, y, update_pw, h, h * 0.5, fill);
+                let done = match o.step {
+                    Step::Comes(percent) => percent as f32 / 100.0,
+                    Step::Opens => 1.0,
+                    _ => 0.0,
+                };
+                if done > 0.0 {
+                    r.push_rect_clip(x, y, update_pw * done, h);
+                    r.fill_rounded_rect(x, y, update_pw, h, h * 0.5, dim(0.62));
+                    r.pop_rect_clip();
+                }
+                r.draw_rounded_rect(x + 0.5, y + 0.5, update_pw - 1.0, h - 1.0, h * 0.5 - 0.5, 1.0, Rgba::new(0.97, 0.97, 0.97, 0.55));
+                let cx0 = x + pad;
+                if o.step == Step::Failed {
+                    draw_alert_icon(r, cx0 + 6.0 * u, mid_y, u, ink);
+                } else {
+                    draw_update_icon(r, cx0 + 6.0 * u, mid_y, u, ink);
+                }
+                draw_pill_text(r, &update_txt, cx0 + 18.0 * u, y, update_tw + 4.0, h, family, b_sz, lw_b, ink, TextAlign::Left);
+                if update_a < 0.995 {
                     r.pop_layer();
                 }
             }
@@ -8182,6 +8267,65 @@ impl UiState {
         }
     }
 
+    /// The newer version to tell of: not one the user skipped or put off.
+    fn update_offer(&self) -> Option<&Offer> {
+        self.update.offer.as_ref().filter(|o| {
+            o.step != Step::Waits
+                || (o.version != self.config.skipped_version && self.update_later.as_ref() != Some(&o.version))
+        })
+    }
+
+    fn update_failed(&self) -> bool {
+        self.update_offer().is_some_and(|o| o.step == Step::Failed)
+    }
+
+    pub fn on_update_news(&mut self, news: crate::update::News) {
+        self.update = news;
+        let asks = self.update_offer().is_some_and(|o| matches!(o.step, Step::Waits | Step::Failed));
+        if !asks && self.pop_open && self.bar_pop == Some(BarPop::Update) {
+            self.close_bar_pop();
+        }
+        if self.settings_open || self.pop_open {
+            self.dirty = true;
+        } else {
+            self.bar_dirty = true;
+        }
+    }
+
+    fn update_click(&mut self, act: UpdateAct, effects: &mut Vec<UiEffect>) {
+        use crate::update::{Cmd, PAGE};
+        let version = self.update.offer.as_ref().map(|o| o.version.clone());
+        match act {
+            UpdateAct::Now => effects.push(UiEffect::Update(Cmd::Fetch)),
+            UpdateAct::Page => effects.push(UiEffect::OpenSettings(PAGE)),
+            UpdateAct::Later => self.update_later = version,
+            UpdateAct::Skip => {
+                self.config.skipped_version = version.unwrap_or_default();
+                effects.push(UiEffect::SaveConfig);
+            }
+            UpdateAct::Check => {
+                // Asked for, so whatever there is is shown.
+                self.update_later = None;
+                if !self.config.skipped_version.is_empty() {
+                    self.config.skipped_version.clear();
+                    effects.push(UiEffect::SaveConfig);
+                }
+                effects.push(UiEffect::Update(Cmd::Check));
+            }
+            UpdateAct::Auto => {
+                self.config.check_updates = !self.config.check_updates;
+                if !self.config.check_updates {
+                    self.update_later = version;
+                }
+                effects.push(UiEffect::SaveConfig);
+            }
+        }
+        if self.pop_open && self.bar_pop == Some(BarPop::Update) {
+            self.close_bar_pop();
+        }
+        self.dirty = true;
+    }
+
     /// New Recycle Bin / Wi-Fi / Bluetooth / System Monitor data from the widget reader.
     pub fn on_bar_data(&mut self, data: crate::widgets::WidgetData) {
         if self.pop_want == crate::widgets::WANT_SYSMON && data.sysmon != self.bar_data.sysmon {
@@ -8311,6 +8455,7 @@ impl UiState {
         self.pop_max_h = CANVAS_H - (bar.y + bar.h + 6.0) - 10.0;
         let (pw, ph) = match kind {
             BarPop::Trash => (310.0, 132.0),
+            BarPop::Update => (300.0, if self.update_failed() { 116.0 } else { 178.0 }),
             BarPop::Kbd => {
                 let n = self.kbd_layouts.len().max(1) as f32;
                 (300.0, (62.0 + n * 46.0 + 8.0 + 32.0 + 14.0).min(self.pop_max_h))
@@ -8413,6 +8558,7 @@ impl UiState {
                 BarPop::SysMon => self.draw_pop_sysmon(r, rc, family, fscale, crisp, accent, ca, lang, live),
                 BarPop::Tray => self.draw_pop_tray(r, rc, family, fscale, crisp, ca, lang, live),
                 BarPop::Privacy => self.draw_pop_privacy(r, rc, family, fscale, crisp, ca, lang),
+                BarPop::Update => self.draw_pop_update(r, rc, family, fscale, crisp, accent, ca, lang, live),
             }
             r.pop_rect_clip();
         }
@@ -8581,6 +8727,85 @@ impl UiState {
             r.draw_text(&name, tx, row.y + 4.0, tw, 19.0, family, 13.5 * fscale, 700, Rgba::new(1.0, 1.0, 1.0, 0.96 * ca), TextAlign::Left, crisp);
             r.draw_text(&apps, tx, row.y + 22.0, tw, 17.0, family, 12.0 * fscale, 500, Rgba::new(1.0, 1.0, 1.0, 0.70 * ca), TextAlign::Left, crisp);
             y += 48.0;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_pop_update(
+        &mut self,
+        r: &mut NativeRenderer,
+        rc: RectF,
+        family: &str,
+        fscale: f32,
+        crisp: bool,
+        accent: Rgba,
+        ca: f32,
+        lang: Lang,
+        live: bool,
+    ) {
+        let Some(offer) = self.update_offer().cloned() else { return };
+        let mine = crate::update::MINE;
+        let v = &offer.version;
+        let failed = offer.step == Step::Failed;
+        let (title, sub) = match (failed, lang) {
+            (true, Lang::Vi) => ("Chưa cập nhật được".to_string(), format!("Bản {mine} vẫn chạy bình thường")),
+            (true, Lang::Zh) => ("更新失败".to_string(), format!("{mine} 仍可正常使用")),
+            (true, Lang::En) => ("Update failed".to_string(), format!("Version {mine} still works as before")),
+            (false, Lang::Vi) => (format!("Có bản {v}"), format!("Đang dùng {mine}")),
+            (false, Lang::Zh) => (format!("新版本 {v}"), format!("当前版本 {mine}")),
+            (false, Lang::En) => (format!("Version {v} is out"), format!("You have {mine}")),
+        };
+        let mb = format!("{:.1} MB", offer.size as f64 / (1024.0 * 1024.0));
+        let sub = match lang {
+            _ if failed || offer.size == 0 => sub,
+            Lang::Vi => format!("{sub} · tải {}", mb.replace('.', ",")),
+            Lang::Zh => format!("{sub} · 下载 {mb}"),
+            Lang::En => format!("{sub} · {mb} to download"),
+        };
+        let (news, now, retry, skip, later) = match lang {
+            Lang::Vi => ("Xem có gì mới", "Cập nhật ngay", "Thử lại", "Bỏ qua bản này", "Để sau"),
+            Lang::Zh => ("查看更新内容", "立即更新", "重试", "跳过此版本", "以后再说"),
+            Lang::En => ("What is new", "Update now", "Try again", "Skip this version", "Later"),
+        };
+        self.pop_header(r, rc, &title, &sub, family, fscale, crisp, ca);
+        let pad = 18.0;
+        let w = rc.w - pad * 2.0;
+        let mut y = rc.y + 64.0;
+        if !failed {
+            let tw = r.measure_text_width(news, family, 12.0 * fscale, 600).ceil();
+            let link = RectF { x: rc.x + pad, y: rc.y + 57.0, w: tw + 18.0, h: 20.0 };
+            let col = r.ink(Rgba::new(1.0, 1.0, 1.0, if self.hover_at(link) { 1.0 } else { 0.86 } * ca));
+            r.draw_text(news, link.x, link.y, tw + 4.0, link.h, family, 12.0 * fscale, 600, col, TextAlign::Left, crisp);
+            // An arrow out of the app
+            let (ax, ay) = (link.x + tw + 7.0, link.y + 13.5);
+            r.draw_line(ax, ay, ax + 6.5, ay - 6.5, 1.4, col);
+            r.draw_polyline(&[(ax + 1.5, ay - 6.5), (ax + 6.5, ay - 6.5), (ax + 6.5, ay - 1.5)], 1.4, col);
+            if live {
+                self.widgets.push(HitItem { rect: link, action: WidgetAction::Update(UpdateAct::Page) });
+            }
+            y = rc.y + 86.0;
+        }
+        let btn = RectF { x: rc.x + pad, y, w, h: 36.0 };
+        let fill = accent.with_alpha(if self.hover_at(btn) { 0.86 } else { 1.0 } * ca);
+        r.fill_rounded_rect(btn.x, btn.y, btn.w, btn.h, 18.0, fill);
+        let label = if failed { retry } else { now };
+        let ink = ink_on(accent).with_alpha(ca);
+        r.draw_text(label, btn.x, btn.y, btn.w, btn.h, family, 13.0 * fscale, 700, ink, TextAlign::Center, crisp);
+        if live {
+            self.widgets.push(HitItem { rect: btn, action: WidgetAction::Update(UpdateAct::Now) });
+        }
+        if failed {
+            return;
+        }
+        let half = (w - 8.0) * 0.5;
+        for (i, (label, act)) in [(skip, UpdateAct::Skip), (later, UpdateAct::Later)].into_iter().enumerate() {
+            let b = RectF { x: rc.x + pad + i as f32 * (half + 8.0), y: y + 44.0, w: half, h: 32.0 };
+            r.draw_glass_pill_btn(b.x, b.y, b.w, b.h, 16.0, self.hover_at(b), false, accent);
+            let col = Rgba::new(1.0, 1.0, 1.0, 0.95 * ca);
+            r.draw_text(label, b.x, b.y, b.w, b.h, family, 12.0 * fscale, 600, col, TextAlign::Center, crisp);
+            if live {
+                self.widgets.push(HitItem { rect: b, action: WidgetAction::Update(act) });
+            }
         }
     }
 
@@ -12232,6 +12457,49 @@ fn draw_bt_icon(r: &NativeRenderer, cx: f32, cy: f32, s: f32, col: Rgba) {
     r.draw_polyline(&pts, 1.6 * s, col);
 }
 
+const AMBER: Rgba = Rgba::new(0.98, 0.75, 0.14, 1.0);
+
+/// Text on a plain colour.
+fn ink_on(fill: Rgba) -> Rgba {
+    if fill.is_dark() {
+        Rgba::new(0.97, 0.97, 0.97, 1.0)
+    } else {
+        Rgba::new(0.04, 0.06, 0.10, 1.0)
+    }
+}
+
+/// What the pill of a newer version says.
+fn update_label(lang: Lang, o: &Offer) -> String {
+    let v = &o.version;
+    match (o.step, lang) {
+        (Step::Waits, Lang::Vi) => format!("Bản {v}"),
+        (Step::Waits, Lang::Zh) => format!("新版 {v}"),
+        (Step::Waits, Lang::En) => format!("Update {v}"),
+        (Step::Comes(p), Lang::Vi) => format!("Đang tải {p}%"),
+        (Step::Comes(p), Lang::Zh) => format!("下载中 {p}%"),
+        (Step::Comes(p), Lang::En) => format!("Downloading {p}%"),
+        (Step::Opens, Lang::Vi) => "Đang mở lại…".to_string(),
+        (Step::Opens, Lang::Zh) => "正在重启…".to_string(),
+        (Step::Opens, Lang::En) => "Reopening…".to_string(),
+        (Step::Failed, Lang::Vi) => "Chưa cập nhật được".to_string(),
+        (Step::Failed, Lang::Zh) => "更新失败".to_string(),
+        (Step::Failed, Lang::En) => "Update failed".to_string(),
+    }
+}
+
+/// An arrow down onto a line, 12 DIPs wide at size `s`.
+fn draw_update_icon(r: &NativeRenderer, cx: f32, cy: f32, s: f32, col: Rgba) {
+    r.draw_line(cx, cy - 6.0 * s, cx, cy + 2.0 * s, 1.8 * s, col);
+    r.draw_polyline(&[(cx - 3.5 * s, cy - 1.2 * s), (cx, cy + 2.3 * s), (cx + 3.5 * s, cy - 1.2 * s)], 1.8 * s, col);
+    r.draw_line(cx - 5.0 * s, cy + 5.6 * s, cx + 5.0 * s, cy + 5.6 * s, 1.8 * s, col);
+}
+
+fn draw_alert_icon(r: &NativeRenderer, cx: f32, cy: f32, s: f32, col: Rgba) {
+    r.draw_circle(cx, cy, 6.0 * s, 1.6 * s, col);
+    r.draw_line(cx, cy - 3.2 * s, cx, cy + 0.6 * s, 1.8 * s, col);
+    r.fill_circle(cx, cy + 3.1 * s, 1.1 * s, col);
+}
+
 /// Recycle-bin can centered at (cx, cy).
 /// Recycle Bin icon at size `s` (1.0 = 12 DIPs wide).
 fn draw_trash_icon(r: &NativeRenderer, cx: f32, cy: f32, s: f32, col: Rgba) {
@@ -13791,6 +14059,49 @@ mod tests {
         ui.bar_pills[BarPop::Bluetooth.idx()] = Some(RectF { x: 100.0, y: 4.0, w: 40.0, h: 32.0 });
         assert_eq!(ui.aim_grace_ms(110.0, 20.0), AIM_GRACE_PILL_MS);
         assert_eq!(ui.aim_grace_ms(150.0, 20.0), AIM_GRACE_MS);
+    }
+
+    #[test]
+    fn a_newer_version_is_told_until_the_user_says_no() {
+        use crate::update::{Cmd, News};
+        let hw = HardwareProfile {
+            detected_refresh_hz: 60,
+            effective_fps_target: 60,
+            effective_hit_test_hz: 60,
+            cpu_cores: 4,
+            total_ram_gb: 8.0,
+            app_ram_mb: 10.0,
+        };
+        let mut ui = UiState::new(AppConfig::default(), hw);
+        let news = |version: &str, step: Step| News {
+            offer: Some(Offer { version: version.into(), size: 1, step }),
+            ..Default::default()
+        };
+        assert!(ui.update_offer().is_none());
+        ui.on_update_news(news("2.0.0", Step::Waits));
+        assert!(ui.update_offer().is_some());
+        let mut effects = Vec::new();
+        // Put off: this one, not the next.
+        ui.update_click(UpdateAct::Later, &mut effects);
+        ui.on_update_news(news("2.0.0", Step::Waits));
+        assert!(ui.update_offer().is_none() && effects.is_empty());
+        ui.on_update_news(news("2.0.1", Step::Waits));
+        assert!(ui.update_offer().is_some());
+        // Skipped: saved.
+        ui.update_click(UpdateAct::Skip, &mut effects);
+        assert!(ui.update_offer().is_none() && ui.config.skipped_version == "2.0.1");
+        assert!(matches!(effects[..], [UiEffect::SaveConfig]));
+        // Asked for in Settings: shown again.
+        effects.clear();
+        ui.update_click(UpdateAct::Check, &mut effects);
+        assert!(ui.update_offer().is_some() && ui.config.skipped_version.is_empty());
+        assert!(matches!(effects[..], [UiEffect::SaveConfig, UiEffect::Update(Cmd::Check)]));
+        // The popup goes once it is being fetched.
+        ui.open_bar_pop(BarPop::Update);
+        ui.on_update_news(news("2.0.1", Step::Comes(3)));
+        assert!(!ui.pop_open && ui.update_offer().is_some());
+        // Its popup waits for a click, whatever the others do.
+        assert!(ui.hover_opens("wifi") && !ui.hover_opens("update"));
     }
 
     #[test]

@@ -1,4 +1,4 @@
-// Rustamic (Dynamic Rust) — Top Bar mode
+// GlassTopBar: Top Bar mode
 // SPDX-License-Identifier: GPL-3.0-only
 //
 // Modification (2026-12-08): the Island itself can stretch into a full-width liquid-glass bar.

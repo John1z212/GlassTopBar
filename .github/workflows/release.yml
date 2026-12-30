@@ -27,14 +27,14 @@ jobs:
             "--remap-path-prefix=$cargoHome=/cargo",
             "--remap-path-prefix=$($env:USERPROFILE)=/user",
             "--remap-path-prefix=$($env:GITHUB_WORKSPACE)=/src",
-            "-C", "link-arg=/PDBALTPATH:dynamic-rust.pdb",
+            "-C", "link-arg=/PDBALTPATH:glasstopbar.pdb",
             # Replaces the flags of .cargo/config.toml, so this one is repeated here.
             "-C", "target-feature=+crt-static"
           )
           $env:CARGO_ENCODED_RUSTFLAGS = ($flags -join $sep)
           cargo build --release --locked
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Copy-Item "target\release\dynamic-rust.exe" "GlassTopBar-$($env:GITHUB_REF_NAME)-windows-x64.exe"
+          Copy-Item "target\release\glasstopbar.exe" "GlassTopBar-$($env:GITHUB_REF_NAME)-windows-x64.exe"
 
       - name: Publish GitHub Release
         shell: pwsh

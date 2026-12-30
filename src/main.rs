@@ -28,6 +28,7 @@ mod textedit;
 mod topbar;
 mod tray;
 mod ui;
+mod update;
 mod widgets;
 mod widgets_win;
 mod win_app;
@@ -37,6 +38,11 @@ fn main() {
     // Helper process that turns the Windows toast banners back on if the app crashes.
     if let Some(pid) = wpn_win::watchdog_arg() {
         wpn_win::run_banner_watchdog(pid);
+        return;
+    }
+    // Copy of this version that puts a newer one in its place.
+    if let Some(pid) = update::swap_arg() {
+        update::swap_version(pid);
         return;
     }
     win_app::run();
