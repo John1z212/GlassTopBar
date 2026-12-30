@@ -285,9 +285,15 @@ fn show_bar(hwnd: HWND) {
 
 fn raise_with(hwnd: HWND, more: SET_WINDOW_POS_FLAGS) {
     let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING | SWP_NOOWNERZORDER | more;
-    unsafe {
-        let _ = SetWindowPos(hwnd, seat_now(), 0, 0, 0, 0, flags);
-    }
+    place_below(hwnd, seat_now(), RECT::default(), flags);
+}
+
+/// Moves, sizes or shows the window right below `seat`. Windows refuses, and does none of it, when
+/// that window has just closed or belongs to a program run as administrator: goes above the others then.
+fn place_below(hwnd: HWND, seat: HWND, r: RECT, flags: SET_WINDOW_POS_FLAGS) {
+    let place =
+        |after| unsafe { SetWindowPos(hwnd, after, r.left, r.top, r.right - r.left, r.bottom - r.top, flags) };
+    let _ = place(seat).or_else(|_| place(HWND_TOPMOST));
 }
 
 /// Another window came to the front: goes below it when it covers the bar, and back up after one
@@ -598,23 +604,13 @@ fn position_window(hwnd: HWND, fallback_dpi: f32, k: f32, reserve: bool) -> (u32
         k,
     });
 
-    unsafe {
-        let _ = SetWindowPos(
-            hwnd,
-            seat_now(),
-            final_x,
-            final_y,
-            phys_w,
-            phys_h,
-            SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_NOOWNERZORDER,
-        );
-    }
     let rect = RECT {
         left: final_x,
         top: final_y,
         right: final_x + phys_w,
         bottom: final_y + phys_h,
     };
+    place_below(hwnd, seat_now(), rect, SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_NOOWNERZORDER);
     (phys_w as u32, phys_h as u32, rect, mon_dpi)
 }
 
@@ -2695,6 +2691,45 @@ mod tests {
         // Snipping Tool's editor and Task Manager are ordinary app windows.
         for exe in ["snippingtool.exe", "taskmgr.exe"] {
             assert_eq!(seat(&[], 0, Some(&win(5, exe))), HWND_TOPMOST, "{exe}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod place_tests {
+    use super::*;
+
+    #[test]
+    fn shown_and_placed_even_when_windows_refuses_the_seat() {
+        unsafe {
+            let window = || {
+                CreateWindowExW(
+                    WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                    w!("Static"),
+                    None,
+                    WS_POPUP,
+                    0,
+                    0,
+                    1,
+                    1,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap()
+            };
+            let closed = window();
+            DestroyWindow(closed).unwrap();
+            let bar = window();
+            let want = RECT { left: -90, top: -80, right: -70, bottom: -50 };
+            place_below(bar, closed, want, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            let mut got = RECT::default();
+            GetWindowRect(bar, &mut got).unwrap();
+            let shown = IsWindowVisible(bar).as_bool();
+            DestroyWindow(bar).unwrap();
+            assert!(shown);
+            assert_eq!(got, want);
         }
     }
 }

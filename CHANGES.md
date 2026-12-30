@@ -1,8 +1,14 @@
 # What is different from the original
 
-GlassTopBar is a modified version of [Rustamic (Dynamic Rust)](https://github.com/AndrewQng/DynamicRust) by AndrewNg (AndrewQng), under GPL-3.0-only. It starts from v1.6.1 (commit `86d4586`, 8 December 2026) and was changed between 8 and 28 December 2026. Later versions of the original are not included.
+GlassTopBar is a modified version of [Rustamic (Dynamic Rust)](https://github.com/AndrewQng/DynamicRust) by AndrewNg (AndrewQng), under GPL-3.0-only. It starts from v1.6.1 (commit `86d4586`, 8 December 2026) and was changed between 8 and 30 December 2026. Later versions of the original are not included.
 
 The original commits are still in the history of this repository, so `git diff 86d4586` shows every line that changed.
+
+## 1.3.7, 30 December 2026
+
+Fixed:
+
+- The bar could stay hidden while the app was running, since 1.3.4: Windows does not let it go right below an always-on-top window of a program run as administrator, such as a frame rate overlay. The bar goes above that window then.
 
 ## 1.3.6, 28 December 2026
 
